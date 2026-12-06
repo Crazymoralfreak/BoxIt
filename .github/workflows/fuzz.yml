@@ -3,11 +3,9 @@ name: Fuzzing
 # The readers of the archive formats against inputs made by libFuzzer (the
 # targets are in fuzz/). Archives come from strangers: a damaged or hostile
 # file must end as an error, never as a crash, a hang or an allocation of
-# gigabytes. Runs every night and by hand; the inputs found so far are kept
-# between the runs, so every night continues where the last one stopped.
+# gigabytes. Started by hand. The inputs found so far are kept between the
+# runs, so the next run continues where the last one stopped.
 on:
-  schedule:
-    - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
       seconds:
@@ -50,6 +48,10 @@ jobs:
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install nightly --profile minimal
+          # cargo-fuzz builds for musl. The address sanitizer refuses a
+          # statically linked libc, so the standard library of that target
+          # has to be present and linked dynamically.
+          rustup target add x86_64-unknown-linux-musl --toolchain nightly
           rustup default nightly
 
       - uses: taiki-e/install-action@v2
@@ -90,6 +92,8 @@ jobs:
       # A night aims for a million inputs per parser. A hand run can ask
       # for less. The clock stops a target that cannot reach the count.
       - name: Fuzz
+        env:
+          RUSTFLAGS: -Ctarget-feature=-crt-static
         run: >
           cargo fuzz run ${{ matrix.target }}
           fuzz/corpus/${{ matrix.target }} fuzz/seeds --

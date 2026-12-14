@@ -64,9 +64,21 @@ jobs:
         run: |
           sudo grep -lR --include='*.list' --include='*.sources' packages.microsoft.com /etc/apt | sudo xargs -r rm -f || true
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends musl musl-dev musl-tools
-          sudo ln -sfn "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc
-          sudo ln -sfn "$(command -v musl-g++)" /usr/local/bin/x86_64-linux-musl-g++
+          sudo apt-get install --yes --no-install-recommends musl musl-dev musl-tools g++
+          gcc_wrap=$(command -v musl-gcc)
+          sudo ln -sfn "$gcc_wrap" /usr/local/bin/x86_64-linux-musl-gcc
+          # musl-tools ships musl-gcc and not musl-g++. UnRAR is C++, so the
+          # same specs file is reused with g++.
+          specs=$(grep -oE '/[^ "]*musl-gcc\.specs' "$gcc_wrap" | head -n 1)
+          if [ -z "$specs" ]; then
+            specs=$(find /usr -name 'musl-gcc.specs' -print -quit 2>/dev/null || true)
+          fi
+          if [ -z "$specs" ]; then
+            echo "musl-gcc did not name its specs file"
+            exit 1
+          fi
+          printf '%s\n' '#!/bin/sh' "exec g++ \"\$@\" -specs \"$specs\"" | sudo tee /usr/local/bin/x86_64-linux-musl-g++ >/dev/null
+          sudo chmod +x /usr/local/bin/x86_64-linux-musl-g++
 
       - uses: taiki-e/install-action@v2
         with:

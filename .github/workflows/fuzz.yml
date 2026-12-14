@@ -74,9 +74,15 @@ jobs:
 
       # cargo fuzz instruments the code in Rust alone. UnRAR is C++: built
       # by clang with the same sanitizers, it is watched like the rest.
+      # UnRAR's build asks clang for libc++, which the runner does not
+      # have until this library is installed. The other targets use g++ and
+      # libstdc++, so they do not need it.
       - name: Build UnRAR with the sanitizers of the fuzzer
         if: matrix.target == 'rar'
         run: |
+          sudo grep -lR --include='*.list' --include='*.sources' packages.microsoft.com /etc/apt | sudo xargs -r rm -f || true
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clang libc++-dev libc++abi-dev
           flags="-fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer -g"
           {
             echo "CC=clang"

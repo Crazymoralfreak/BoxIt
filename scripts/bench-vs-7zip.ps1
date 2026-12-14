@@ -18,6 +18,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# A splatted "--flag" is handed to a native program as a bare "-" on current
+# Windows PowerShell. The flags below are written out so they arrive whole.
 
 $sevenZip = @("7z", "7zz", "7za") |
     Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } |
@@ -49,9 +51,13 @@ New-Item -ItemType Directory -Force $Work | Out-Null
 # The same files for both programs, written by BoxIt: the corpus is
 # generated, the same bytes on every machine.
 $corpus = Join-Path $Work "corpus"
-$scale = if ($Small) { @() } else { @("--full") }
-$sets = (& $Cli bench --corpus $corpus @scale --json | Out-String) | ConvertFrom-Json
+if ($Small) {
+    $written = & $Cli bench --corpus $corpus --json | Out-String
+} else {
+    $written = & $Cli bench --corpus $corpus --full --json | Out-String
+}
 if ($LASTEXITCODE -ne 0) { throw "the corpus was not written" }
+$sets = $written | ConvertFrom-Json
 
 $cases = @(
     @{ Format = "zip"; Switches = @("-tzip", "-mx=5") },

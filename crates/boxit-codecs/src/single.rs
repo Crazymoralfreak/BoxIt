@@ -151,6 +151,9 @@ impl ArchiveWriter for SingleCreator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boxit_core::{EntrySink, OpContext, Selection};
+    use flate2::{Compression, GzBuilder};
+    use std::io::Write;
 
     #[test]
     fn the_entry_is_named_after_the_file() {
@@ -163,5 +166,61 @@ mod tests {
         assert_eq!(inner_name("backup", Stream::Lz4), "backup");
         assert_eq!(inner_name(".gz", Stream::Gzip), "data");
         assert_eq!(inner_name("İ.gz", Stream::Gzip), "İ");
+    }
+
+    fn gzip_bytes(name: Option<&str>, body: &[u8]) -> Vec<u8> {
+        let mut builder = GzBuilder::new();
+        if let Some(name) = name {
+            builder = builder.filename(name);
+        }
+        let mut encoder = builder.write(Vec::new(), Compression::default());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn gzip_keeps_a_nested_file_name_and_skips_empty_ones() {
+        let nested = gzip_bytes(Some("dir/nested.txt"), b"hi");
+        let reader = SingleReader::new(Source::memory("x.gz", nested), Stream::Gzip);
+        assert_eq!(reader.entry().meta.path, "nested.txt");
+
+        let empty = gzip_bytes(Some(""), b"hi");
+        let reader = SingleReader::new(Source::memory("x.gz", empty), Stream::Gzip);
+        assert_eq!(reader.entry().meta.path, "x");
+
+        let plain = gzip_bytes(None, b"hi");
+        let reader = SingleReader::new(Source::memory("notes.gz", plain), Stream::Gzip);
+        assert_eq!(reader.entry().meta.path, "notes");
+
+        let builder = GzBuilder::new()
+            .mtime(1_700_000_000)
+            .filename(r"C:\tmp\leaf.txt");
+        let mut encoder = builder.write(Vec::new(), Compression::default());
+        encoder.write_all(b"hi").unwrap();
+        let stamped = encoder.finish().unwrap();
+        let reader = SingleReader::new(Source::memory("leaf.gz", stamped), Stream::Gzip);
+        let entry = reader.entry();
+        assert_eq!(entry.meta.path, "leaf.txt");
+        assert!(entry.meta.modified.is_some());
+    }
+
+    #[test]
+    fn extract_skips_entries_outside_the_selection() {
+        struct Drain;
+        impl EntrySink for Drain {
+            fn accept(
+                &self,
+                _entry: &boxit_core::Entry,
+                _data: &mut dyn Read,
+            ) -> boxit_core::Result<()> {
+                panic!("selection should skip the entry");
+            }
+        }
+
+        let bytes = gzip_bytes(Some("a.txt"), b"payload");
+        let mut reader = SingleReader::new(Source::memory("a.gz", bytes), Stream::Gzip);
+        let entry = reader.entry();
+        let pick = Selection::paths([entry.meta.path.clone() + ".other"]);
+        reader.extract(&pick, &Drain, &OpContext::silent()).unwrap();
     }
 }

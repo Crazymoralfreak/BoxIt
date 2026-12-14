@@ -260,6 +260,9 @@ mod tests {
         }
         assert_eq!(NameEncoding::from_label("auto"), Some(NameEncoding::Auto));
         assert_eq!(NameEncoding::from_label("no-such-thing"), None);
+        let named = NameEncoding::from_label("utf-8").unwrap();
+        assert_eq!(named.label(), "utf-8");
+        assert!(matches!(named, NameEncoding::Named(_)));
     }
 
     #[test]

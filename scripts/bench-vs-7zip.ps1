@@ -24,12 +24,21 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+function Resolve-SevenZip {
+    foreach ($name in @("7zz", "7z", "7za")) {
+        $found = Get-Command $name -ErrorAction SilentlyContinue
+        if ($found) { return $found.Source }
+    }
+    throw "7-Zip was not found on the PATH"
+}
+
 if ($Profile -eq "release") {
     if (-not $Set -or -not $Report -or $Small -or $PSBoundParameters.ContainsKey("Runs")) {
         throw "Release requires -Set and -Report and uses a fixed scale and repetition count"
     }
-    $sevenZip = Get-Command 7zz -CommandType Application -ErrorAction Stop
-    node "$PSScriptRoot/bench-comparison.mjs" $Set $Cli $sevenZip.Source $Report
+    $sevenZip = Resolve-SevenZip
+    node "$PSScriptRoot/bench-comparison.mjs" $Set $Cli $sevenZip $Report
     if ($LASTEXITCODE -ne 0) { throw "Comparison failed for $Set" }
     return
 }
@@ -37,10 +46,7 @@ if ($Profile -eq "release") {
 # A splatted "--flag" is handed to a native program as a bare "-" on current
 # Windows PowerShell. The flags below are written out so they arrive whole.
 
-$sevenZip = @("7z", "7zz", "7za") |
-    Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } |
-    Select-Object -First 1
-if (-not $sevenZip) { throw "7-Zip was not found on the PATH" }
+$sevenZip = Resolve-SevenZip
 $Cli = (Resolve-Path $Cli).Path
 
 # The best time of several runs: the others were slowed down by something

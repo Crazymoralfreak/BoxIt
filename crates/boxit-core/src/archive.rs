@@ -408,6 +408,13 @@ mod tests {
     #[test]
     fn default_reader_hooks_leave_comments_and_non_solid_ties_empty() {
         struct Hollow;
+        struct Drain;
+
+        impl EntrySink for Drain {
+            fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+                Ok(())
+            }
+        }
 
         impl ArchiveReader for Hollow {
             fn capabilities(&self) -> Capabilities {
@@ -434,6 +441,8 @@ mod tests {
 
         let mut reader = Hollow;
         let ctx = OpContext::silent();
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 1);
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
         assert_eq!(reader.comment(&ctx).unwrap(), None);
         assert_eq!(reader.tied(0, &ctx).unwrap(), Vec::<u64>::new());
         assert_eq!(
@@ -460,6 +469,13 @@ mod tests {
     #[test]
     fn solid_ties_list_later_indexes() {
         struct Solid;
+        struct Drain;
+
+        impl EntrySink for Drain {
+            fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+                Ok(())
+            }
+        }
 
         impl ArchiveReader for Solid {
             fn capabilities(&self) -> Capabilities {
@@ -491,6 +507,8 @@ mod tests {
 
         let mut reader = Solid;
         let ctx = OpContext::silent();
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 3);
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
         assert_eq!(reader.tied(0, &ctx).unwrap(), vec![1, 2]);
         assert_eq!(reader.tied(2, &ctx).unwrap(), Vec::<u64>::new());
     }

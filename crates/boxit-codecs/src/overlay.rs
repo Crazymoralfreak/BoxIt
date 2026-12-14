@@ -211,5 +211,18 @@ mod tests {
         // A program with nothing recognizable after it.
         let bare = pe(b"not an archive", None, 0, 0);
         assert!(find(&Source::memory("a.exe", bare)).unwrap().is_none());
+        // FileAlignment outside the accepted power-of-two window is ignored.
+        let mut odd = pe(b"PK\x03\x04", None, 1, 0xE0);
+        odd[64 + 24 + 0x24..][..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(find(&Source::memory("a.exe", odd)).unwrap().is_some());
+        // A truncated optional header stops before FileAlignment is read.
+        let mut cut = pe(b"PK\x03\x04", None, 1, 0x20);
+        let table = 64 + 24 + 0x20;
+        cut.truncate(table + 20);
+        assert!(find(&Source::memory("a.exe", cut)).unwrap().is_none());
+        // A huge pad window is refused instead of scanning megabytes of noise.
+        let mut huge = pe(b"noise", Some(600), 0, 0xE0);
+        huge[64 + 24 + 0x24..][..4].copy_from_slice(&(256 * 1024u32).to_le_bytes());
+        assert!(find(&Source::memory("a.exe", huge)).unwrap().is_none());
     }
 }

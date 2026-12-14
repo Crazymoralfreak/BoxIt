@@ -2569,4 +2569,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn library_codes_methods_and_paths_are_mapped() {
+        assert_eq!(fault(ERAR_NO_MEMORY).code, "notEnoughMemory");
+        assert_eq!(fault(ERAR_LARGE_DICT).code, "notEnoughMemory");
+        assert_eq!(fault(ERAR_BAD_DATA).code, "damaged");
+        assert_eq!(fault(ERAR_BAD_ARCHIVE).code, "damaged");
+        assert_eq!(fault(ERAR_EREFERENCE).code, "damaged");
+        assert_eq!(fault(ERAR_UNKNOWN_FORMAT).code, "unsupportedArchive");
+        assert_eq!(fault(ERAR_MISSING_PASSWORD).code, "passwordRequired");
+        assert_eq!(fault(ERAR_BAD_PASSWORD).code, "wrongPassword");
+        assert_eq!(fault(ERAR_EOPEN).code, "io");
+        assert_eq!(fault(ERAR_EREAD).code, "io");
+        assert_eq!(fault(9999).code, "internal");
+        assert_eq!(Fault::Password.error().code, "wrongPassword");
+        assert_eq!(Fault::Failed(Error::new("damaged")).error().code, "damaged");
+
+        assert_eq!(method(10, METHOD_STORE).as_ref(), "Store");
+        assert_eq!(method(10, 1).as_ref(), "RAR 1.5");
+        assert_eq!(method(20, 1).as_ref(), "RAR 2");
+        assert_eq!(method(30, 1).as_ref(), "RAR 3");
+        assert_eq!(method(40, 1).as_ref(), "RAR 5");
+        assert_eq!(method(60, 1).as_ref(), "RAR 7");
+        assert!(method(80, 1).contains("80"));
+
+        assert_eq!(
+            link_target(REDIRECT_WINDOWS_LINK, String::from("\\??\\C:\\Users\\x")),
+            "C:/Users/x"
+        );
+        assert_eq!(
+            link_target(REDIRECT_JUNCTION, String::from("/??/D:\\a")),
+            "D:/a"
+        );
+        assert_eq!(
+            link_target(REDIRECT_UNIX_LINK, String::from("a\\b")),
+            if cfg!(windows) { "a/b" } else { "a\\b" }
+        );
+
+        let mut buffer = [0 as WCHAR; 4];
+        assert!(put("ab", &mut buffer));
+        assert!(!put("abcdef", &mut buffer));
+        assert_eq!(text(&[b'a' as WCHAR, b'b' as WCHAR, 0]), "ab");
+        assert_eq!(State::gone().code, "internal");
+        assert!(!Named::new(Path::new("plain.rar"), false).unwrap().alone);
+    }
 }

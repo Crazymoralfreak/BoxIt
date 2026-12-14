@@ -772,3 +772,92 @@ impl<W: Write + Seek + Send> ArchiveWriter for ZipCreator<W> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_errors_and_method_names_are_mapped() {
+        assert_eq!(
+            convert(ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED)).code,
+            "passwordRequired"
+        );
+        assert_eq!(
+            convert(ZipError::UnsupportedArchive("solid")).code,
+            "unsupportedArchive"
+        );
+        assert_eq!(convert(ZipError::InvalidPassword).code, "wrongPassword");
+        assert_eq!(
+            convert(ZipError::CompressionMethodNotSupported(99)).code,
+            "unsupportedMethod"
+        );
+        assert_eq!(
+            convert(ZipError::Io(io::ErrorKind::PermissionDenied.into())).code,
+            "accessDenied"
+        );
+        assert_eq!(method_name(CompressionMethod::Stored), Method::Store.name());
+        assert_eq!(
+            method_name(CompressionMethod::Deflate64),
+            Method::Deflate64.name()
+        );
+        assert_eq!(method_name(CompressionMethod::Ppmd), Method::Ppmd.name());
+        assert_ne!(method_name(CompressionMethod::AES), "");
+    }
+
+    #[test]
+    fn extra_times_and_entry_options_cover_the_fields() {
+        let mut extra = Vec::new();
+        // Truncated field ends the walk.
+        extra.extend_from_slice(&EXTRA_UNIX_TIME.to_le_bytes());
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        assert!(parse_extra_times(&extra).modified.is_none());
+        extra.clear();
+        // Unix time with the modified flag, then an NTFS block.
+        extra.extend_from_slice(&EXTRA_UNIX_TIME.to_le_bytes());
+        extra.extend_from_slice(&5u16.to_le_bytes());
+        extra.push(1);
+        extra.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        let times = parse_extra_times(&extra);
+        assert_eq!(times.modified, Some(Timestamp::from_seconds(1_700_000_000)));
+        extra.clear();
+        extra.extend_from_slice(&EXTRA_NTFS.to_le_bytes());
+        let mut body = vec![0u8; 4];
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&24u16.to_le_bytes());
+        let ticks = to_windows_time(Timestamp::from_seconds(1_700_000_000)).unwrap();
+        body.extend_from_slice(&ticks.to_le_bytes());
+        body.extend_from_slice(&ticks.to_le_bytes());
+        body.extend_from_slice(&ticks.to_le_bytes());
+        extra.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        extra.extend_from_slice(&body);
+        let times = parse_extra_times(&extra);
+        assert_eq!(times.modified, from_windows_time(ticks));
+        assert_eq!(times.accessed, from_windows_time(ticks));
+        assert_eq!(times.created, from_windows_time(ticks));
+
+        let mut options = CreateOptions::new(ArchiveFormat::Zip);
+        options.method = Some(Method::Deflate64);
+        assert_eq!(compression(&options).unwrap_err().code, "unsupportedMethod");
+        options.method = Some(Method::Ppmd);
+        assert!(compression(&options).is_ok());
+        let meta = EntryMeta {
+            windows_attributes: Some(0x20),
+            modified: Some(Timestamp::from_seconds(1_700_000_000)),
+            accessed: Some(Timestamp::from_seconds(1_700_000_001)),
+            created: Some(Timestamp::from_seconds(1_700_000_002)),
+            ..EntryMeta::file("a.txt", 1)
+        };
+        let built = entry_options(&meta, compression(&options).unwrap(), None).unwrap();
+        let _ = built;
+        let dir = EntryMeta {
+            windows_attributes: Some(0x10),
+            ..EntryMeta::directory("docs")
+        };
+        assert!(entry_options(&dir, compression(&options).unwrap(), None).is_ok());
+        assert_eq!(
+            link_unsupported(&EntryMeta::file("x", 0)).code,
+            "hardlinkUnsupported"
+        );
+    }
+}

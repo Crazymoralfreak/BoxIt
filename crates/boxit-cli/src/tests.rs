@@ -596,3 +596,218 @@ fn the_corpus_is_written_out_for_other_archivers() {
         48
     );
 }
+
+#[test]
+fn enums_map_to_engine_policies() {
+    assert_eq!(LevelArg::Store.level(), boxit_core::Level::Store);
+    assert_eq!(LevelArg::Fast.level(), boxit_core::Level::Fast);
+    assert_eq!(LevelArg::Normal.level(), boxit_core::Level::Normal);
+    assert_eq!(LevelArg::Maximum.level(), boxit_core::Level::Maximum);
+    assert_eq!(LevelArg::Ultra.level(), boxit_core::Level::Ultra);
+    assert!(LevelArg::for_format(Some(LevelArg::Normal), ArchiveFormat::BoxIt).is_err());
+    assert_eq!(
+        LevelArg::for_format(None, ArchiveFormat::BoxIt).unwrap(),
+        boxit_core::Level::default()
+    );
+    assert_eq!(
+        LevelArg::for_format(Some(LevelArg::Fast), ArchiveFormat::Zip).unwrap(),
+        boxit_core::Level::Fast
+    );
+
+    for (arg, method) in [
+        (MethodArg::Store, boxit_core::Method::Store),
+        (MethodArg::Deflate, boxit_core::Method::Deflate),
+        (MethodArg::Bzip2, boxit_core::Method::Bzip2),
+        (MethodArg::Lzma, boxit_core::Method::Lzma),
+        (MethodArg::Lzma2, boxit_core::Method::Lzma2),
+        (MethodArg::Ppmd, boxit_core::Method::Ppmd),
+        (MethodArg::Zstd, boxit_core::Method::Zstd),
+        (MethodArg::Xz, boxit_core::Method::Xz),
+    ] {
+        assert_eq!(arg.method(), method);
+    }
+    assert_eq!(ConflictArg::Ask.policy(), boxit_core::ConflictPolicy::Ask);
+    assert_eq!(ConflictArg::Skip.policy(), boxit_core::ConflictPolicy::Skip);
+    assert_eq!(
+        ConflictArg::Overwrite.policy(),
+        boxit_core::ConflictPolicy::Overwrite
+    );
+    assert_eq!(
+        ConflictArg::Rename.policy(),
+        boxit_core::ConflictPolicy::Rename
+    );
+    assert_eq!(SymlinkArg::Skip.policy(), boxit_core::SymlinkPolicy::Skip);
+    assert_eq!(
+        SymlinkArg::Extract.policy(),
+        boxit_core::SymlinkPolicy::Extract
+    );
+    assert_eq!(SymlinkArg::Ask.policy(), boxit_core::SymlinkPolicy::Ask);
+}
+
+#[test]
+fn convert_diff_find_estimate_and_batch_cover_the_extras() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let zip = root.path().join("notes.zip");
+    let seven = root.path().join("notes.7z");
+    assert_eq!(
+        boxit(&["create", text_of(&zip), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        boxit(&[
+            "convert",
+            text_of(&zip),
+            text_of(&seven),
+            "--format",
+            "7z",
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    assert!(seven.is_file());
+    assert_eq!(
+        typed("en", &["diff", text_of(&zip), text_of(&seven)]),
+        EXIT_OK
+    );
+    assert_eq!(boxit(&["diff", text_of(&zip), text_of(&seven)]), EXIT_OK);
+    assert_eq!(boxit(&["find", text_of(&zip), "*.txt"]), EXIT_OK);
+    assert_eq!(typed("ru", &["find", text_of(&zip), "readme*"]), EXIT_OK);
+    assert_eq!(
+        boxit(&["estimate", &project, "--format", "zip", "--level", "fast"]),
+        EXIT_OK
+    );
+    assert_eq!(typed("en", &["estimate", &project]), EXIT_OK);
+    let batch_out = root.path().join("batch");
+    assert_eq!(
+        boxit(&["batch", "test", text_of(&zip), text_of(&seven)]),
+        EXIT_OK
+    );
+    assert_eq!(
+        boxit(&["batch", "extract", text_of(&zip), "-o", text_of(&batch_out)]),
+        EXIT_OK
+    );
+    assert!(batch_out.join("notes").exists());
+    assert_eq!(boxit(&["batch", "extract", text_of(&zip)]), EXIT_FAILED);
+}
+
+#[test]
+fn an_archive_is_updated_and_listed_for_people() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("notes.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&archive), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "update",
+                text_of(&archive),
+                "--delete",
+                "project/readme.txt",
+                "--rename",
+                "project/docs/пример.txt=project/docs/sample.txt"
+            ]
+        ),
+        EXIT_OK
+    );
+    assert_eq!(typed("en", &["list", text_of(&archive)]), EXIT_OK);
+    assert_eq!(
+        boxit(&["update", text_of(&archive), "--delete", "no/such"]),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        boxit(&["update", text_of(&archive), "--rename", "broken"]),
+        EXIT_FAILED
+    );
+}
+
+#[test]
+fn repair_talks_to_people_and_uses_a_default_destination() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("broken.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&archive), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    let end = bytes
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .unwrap();
+    bytes.truncate(end);
+    fs::write(&archive, &bytes).unwrap();
+    assert_eq!(typed("en", &["repair", text_of(&archive)]), EXIT_OK);
+    let repaired = root.path().join("broken.repaired.zip");
+    assert!(repaired.is_file());
+}
+
+#[test]
+fn help_and_version_exit_cleanly_through_run() {
+    let host = Host {
+        language: String::from("en"),
+        prompts: false,
+    };
+    assert_eq!(run(["boxit", "--help"], &host), EXIT_OK);
+    assert_eq!(run(["boxit", "--version"], &host), EXIT_OK);
+    assert_eq!(run(["boxit", "explode"], &host), EXIT_USAGE);
+    assert_eq!(
+        run(["boxit", "list", "missing-nowhere.zip", "--json"], &host),
+        EXIT_FAILED
+    );
+}
+
+#[test]
+fn extract_with_no_limits_and_rename_conflicts() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("a.zip");
+    assert_eq!(boxit(&["create", text_of(&archive), &project]), EXIT_OK);
+    let out = root.path().join("out");
+    assert_eq!(
+        boxit(&["extract", text_of(&archive), "-o", text_of(&out)]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "extract",
+                text_of(&archive),
+                "-o",
+                text_of(&out),
+                "--conflicts",
+                "rename",
+                "--no-limits"
+            ]
+        ),
+        EXIT_OK
+    );
+}
+
+#[test]
+fn create_reports_volumes_in_human_form() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("cut.zip");
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "create",
+                text_of(&archive),
+                &project,
+                "--volume",
+                "64k",
+                "--level",
+                "store"
+            ]
+        ),
+        EXIT_OK
+    );
+}

@@ -75,7 +75,7 @@ fn boxit_ties_are_local_and_skipped_prefixes_do_not_shift_the_next_file() {
             } else {
                 let mut bytes = Vec::new();
                 data.read_to_end(&mut bytes)?;
-                assert_eq!(bytes, [8,9]);
+                assert_eq!(bytes, [8, 9]);
             }
             Ok(())
         }
@@ -85,8 +85,8 @@ fn boxit_ties_are_local_and_skipped_prefixes_do_not_shift_the_next_file() {
     let tree = vec![
         file("first", vec![42; 1234], 0),
         folder("empty", 0),
-        file("next", vec![8,9], 0),
-        file("separate", vec![5; 1<<20], 0),
+        file("next", vec![8, 9], 0),
+        file("separate", vec![5; 1 << 20], 0),
     ];
     let path = pack(&tmp, &fast(ArchiveFormat::BoxIt), &tree, &ctx).unwrap();
     let mut opened = open(&path, OpenOptions::default()).unwrap();
@@ -94,7 +94,10 @@ fn boxit_ties_are_local_and_skipped_prefixes_do_not_shift_the_next_file() {
     for id in [1, 2, 3, 4] {
         assert_eq!(opened.reader.tied(id, &ctx).unwrap(), []);
     }
-    opened.reader.extract(&Selection::indexes(vec![0,2]), &Prefix, &ctx).unwrap();
+    opened
+        .reader
+        .extract(&Selection::indexes(vec![0, 2]), &Prefix, &ctx)
+        .unwrap();
 }
 
 #[test]

@@ -528,4 +528,22 @@ mod tests {
         let error = Source::open(Path::new("no/such/file.zip")).err().unwrap();
         assert_eq!(error.code, "notFound");
     }
+
+    #[test]
+    fn a_suffix_is_only_of_a_single_file_in_the_middle() {
+        let source = Source::memory("a.zip", b"0123456789".to_vec());
+        assert_eq!(source.suffix(0).err().unwrap().code, "internal");
+        assert_eq!(source.suffix(10).err().unwrap().code, "internal");
+        let cut = source.suffix(3).unwrap();
+        assert_eq!(cut.size(), 7);
+        assert_eq!(cut.head(8).unwrap(), b"3456789");
+        // Volumes cannot be cut again.
+        let folder = tempfile::tempdir().unwrap();
+        for (number, part) in [b"ab", b"cd"].into_iter().enumerate() {
+            let name = volumes::name("cut.zip", number as u64 + 1);
+            fs::write(folder.path().join(name), part).unwrap();
+        }
+        let volumes = Source::open(&folder.path().join("cut.zip.001")).unwrap();
+        assert_eq!(volumes.suffix(1).err().unwrap().code, "internal");
+    }
 }

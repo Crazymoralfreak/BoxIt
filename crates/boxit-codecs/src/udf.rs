@@ -648,3 +648,98 @@ pub(crate) fn list(disc: &mut Disc) -> Result<Option<Vec<Node>>> {
     }
     Ok(Some(nodes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stored::Extent;
+
+    fn tag(kind: u16) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[0..2].copy_from_slice(&kind.to_le_bytes());
+        let sum = bytes
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != 4)
+            .fold(0u8, |sum, (_, byte)| sum.wrapping_add(*byte));
+        bytes[4] = sum;
+        bytes
+    }
+
+    #[test]
+    fn a_tag_needs_its_kind_and_its_sum() {
+        assert!(!tagged(&[], TAG_ANCHOR));
+        assert!(!tagged(&[0; 15], TAG_ANCHOR));
+        let mut bytes = tag(TAG_ANCHOR);
+        assert!(tagged(&bytes, TAG_ANCHOR));
+        assert!(!tagged(&bytes, TAG_FILE));
+        bytes[4] ^= 1;
+        assert!(!tagged(&bytes, TAG_ANCHOR));
+    }
+
+    #[test]
+    fn udf_times_and_text_follow_the_spec() {
+        assert_eq!(time(&[0; 11], 0), None);
+        let mut stamp = [0u8; 12];
+        // Year zero and month zero: no time.
+        assert_eq!(time(&stamp, 0), None);
+        stamp[2..4].copy_from_slice(&2020u16.to_le_bytes());
+        stamp[4] = 2;
+        stamp[5] = 29;
+        stamp[6] = 12;
+        stamp[7] = 30;
+        stamp[8] = 70; // clamped to 59
+                       // Zone unknown: local wall clock.
+        stamp[0..2].copy_from_slice(&0x1u16.to_le_bytes());
+        assert!(time(&stamp, 0).is_some());
+        // An invalid civil date.
+        stamp[4] = 13;
+        assert_eq!(time(&stamp, 0), None);
+        stamp[4] = 1;
+        stamp[5] = 1;
+        // A known zone of +60 minutes.
+        let zone = (1u16 << 12) | 0x3C;
+        stamp[0..2].copy_from_slice(&zone.to_le_bytes());
+        assert!(time(&stamp, 0).is_some());
+        // Zone of -2047 minutes: treated as unknown.
+        stamp[0..2].copy_from_slice(&((1u16 << 12) | 0x801u16).to_le_bytes());
+        assert!(time(&stamp, 0).is_some());
+
+        assert_eq!(text(&[]), "");
+        assert_eq!(text(&[8, b'a', b'b']), "ab");
+        let wide: Vec<u8> = [16].into_iter().chain([0u8, b'A', 0, b'B']).collect();
+        assert_eq!(text(&wide), "AB");
+        assert_eq!(text(&[255, 0xD8, 0x00]), "\u{fffd}");
+    }
+
+    #[test]
+    fn a_part_of_pieces_skips_and_cuts() {
+        let pieces = [
+            Extent {
+                offset: 100,
+                length: 10,
+            },
+            Extent::hole(20),
+            Extent {
+                offset: 200,
+                length: 30,
+            },
+        ];
+        assert_eq!(part(&pieces, 0, 0), Some(vec![]));
+        assert_eq!(
+            part(&pieces, 5, 40),
+            Some(vec![
+                Extent {
+                    offset: 105,
+                    length: 5
+                },
+                Extent::hole(20),
+                Extent {
+                    offset: 200,
+                    length: 15
+                },
+            ])
+        );
+        assert_eq!(part(&pieces, 100, 1), None);
+    }
+}

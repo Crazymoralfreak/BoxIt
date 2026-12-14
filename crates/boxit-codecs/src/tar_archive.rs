@@ -675,4 +675,45 @@ mod tests {
         assert_ne!(got[0].meta.path, "Отчёт за квартал/Итоговая таблица.txt");
         assert!(!got[0].meta.path.contains('\u{fffd}'));
     }
+
+    #[test]
+    fn unknown_size_links_and_a_short_file_are_written_and_read() {
+        let ctx = OpContext::silent();
+        let mut bytes = Vec::new();
+        let mut creator = Box::new(TarCreator::new(Box::new(Plain(&mut bytes))));
+        let unknown = EntryMeta {
+            size: None,
+            ..EntryMeta::file("unknown.bin", 0)
+        };
+        creator.add(&unknown, &mut &b"xyz"[..], &ctx).unwrap();
+        let link = EntryMeta::symlink("link", "target-name");
+        creator.add(&link, &mut io::empty(), &ctx).unwrap();
+        let long_link = EntryMeta::symlink("l", "t".repeat(200));
+        creator.add(&long_link, &mut io::empty(), &ctx).unwrap();
+        creator.finish().unwrap();
+        let got = listed(bytes, OpenOptions::default());
+        assert_eq!(got[0].meta.size, Some(3));
+        assert_eq!(got[1].meta.link_target.as_deref(), Some("target-name"));
+        assert_eq!(got[2].meta.link_target.as_deref(), Some(&*"t".repeat(200)));
+
+        // A reader that hits EOF before the promised size.
+        let mut whole = Whole {
+            data: &mut &b"ab"[..],
+            left: 5,
+        };
+        let mut buf = [0u8; 8];
+        assert_eq!(whole.read(&mut buf).unwrap(), 2);
+        assert!(whole.read(&mut buf).is_err());
+        assert_eq!(whole.read(&mut []).unwrap(), 0);
+
+        let mut exact = Exact {
+            data: &mut &b"ab"[..],
+            left: 5,
+            ended: false,
+        };
+        let mut out = [0u8; 5];
+        assert_eq!(exact.read(&mut out).unwrap(), 2);
+        assert_eq!(exact.read(&mut out[2..]).unwrap(), 3);
+        assert_eq!(&out, b"ab\0\0\0");
+    }
 }

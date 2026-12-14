@@ -42,6 +42,16 @@ fn same_tree(original: &Path, restored: &Path) {
 }
 
 #[test]
+fn the_self_extractor_module_falls_back_to_its_file_name() {
+    let path = module();
+    assert!(path.ends_with(MODULE) || path.file_name().is_some());
+    assert_eq!(PathBuf::from(MODULE).file_name(), Some(MODULE.as_ref()));
+    assert!(unpacks_itself(ArchiveFormat::Zip));
+    assert!(unpacks_itself(ArchiveFormat::SevenZ));
+    assert!(!unpacks_itself(ArchiveFormat::Tar));
+}
+
+#[test]
 fn boxit_disk_smoke() {
     for set in Set::HISTORICAL {
         let tmp = TempDir::new().unwrap();

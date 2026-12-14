@@ -181,6 +181,94 @@ fn a_format_that_is_only_read_is_not_changed() {
 }
 
 #[test]
+fn a_folder_removal_takes_its_children_and_a_file_is_replaced() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let docs = index_of(&archive, "set/docs");
+    let note = index_of(&archive, "set/note.txt");
+    let replacement = root.path().join("fresh.txt");
+    fs::write(&replacement, "fresh note").unwrap();
+    let updated = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive.clone(),
+            removed: [docs].into(),
+            renamed: std::collections::BTreeMap::default(),
+            added: Vec::new(),
+            replaced: vec![(note, replacement)],
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(!updated.repacked);
+    let listed = names(&archive);
+    assert_eq!(listed, ["set/note.txt"]);
+    let out = root.path().join("out");
+    Archive::open(&archive, OpenOptions::default())
+        .unwrap()
+        .extract(
+            &out,
+            Selection::All,
+            ExtractOptions::default(),
+            &OpContext::silent(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(out.join("set/note.txt")).unwrap(),
+        "fresh note"
+    );
+}
+
+#[test]
+fn a_tar_gz_rename_repacks_and_a_missing_archive_is_named() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(
+        root.path(),
+        "notes.tar.gz",
+        CreateOptions::new(ArchiveFormat::TarGz),
+    );
+    let right = index_of(&archive, "set/docs/right.txt");
+    let mut renamed = std::collections::BTreeMap::new();
+    renamed.insert(right, String::from("set/docs/moved.txt"));
+    let updated = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive.clone(),
+            removed: std::collections::BTreeSet::default(),
+            renamed,
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(updated.repacked);
+    assert_eq!(
+        names(&archive),
+        ["set/docs/left.txt", "set/docs/moved.txt", "set/note.txt"]
+    );
+
+    let missing = root.path().join("gone.zip");
+    let error = update(
+        &UpdateRequest {
+            archive: missing.clone(),
+            destination: missing,
+            removed: [1].into(),
+            renamed: std::collections::BTreeMap::default(),
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "notFound");
+    assert!(error.params.contains_key("path"));
+}
+
+#[test]
 fn an_experimental_boxit_archive_cannot_be_rewritten() {
     let root = TempDir::new().unwrap();
     let archive = packed(
@@ -203,5 +291,8 @@ fn an_experimental_boxit_archive_cannot_be_rewritten() {
     )
     .unwrap_err();
     assert_eq!(error.code, "cannotModify");
-    assert_eq!(error.params.get("format").map(String::as_str), Some("boxit"));
+    assert_eq!(
+        error.params.get("format").map(String::as_str),
+        Some("boxit")
+    );
 }

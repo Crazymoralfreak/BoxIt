@@ -1253,4 +1253,36 @@ pub(crate) mod tests {
             );
         }
     }
+
+    #[test]
+    fn times_and_rock_ridge_fields_cover_their_edges() {
+        assert_eq!(short_time(&[0; 6]), None);
+        assert_eq!(short_time(&[100, 0, 1, 0, 0, 0, 0]), None);
+        assert!(short_time(&[123, 1, 2, 3, 4, 70, 0]).is_some());
+        assert_eq!(long_time(&[0; 16]), None);
+        let mut stamp = *b"0000000000000000\0";
+        assert_eq!(long_time(&stamp), None);
+        stamp[..16].copy_from_slice(b"2020010212131459");
+        stamp[16] = 0;
+        assert!(long_time(&stamp).is_some());
+        assert_eq!(moment((2020, 13, 1), (0, 0, 0), 0), None);
+
+        let mut ridge = Ridge::default();
+        ridge.name(&[0x06, b'x']); // folder/parent flags: ignored
+        ridge.name(&[0, b'a', b'b']);
+        assert_eq!(ridge.name, b"ab");
+        ridge.link(&[0, 0x02, 1, b'x']); // relative "."
+        ridge.link(&[0, 0x04, 2, b'.', b'.']);
+        ridge.link(&[0, 0x08, 0]);
+        ridge.link(&[0, 0, 3, b'o', b'n', b'e']);
+        ridge.link(&[1, 0, 3, b't', b'w', b'o']); // continues
+        assert!(ridge.target.as_ref().is_some_and(|t| t.starts_with(b"/")));
+        // Truncated SL length stops the walk.
+        ridge.link(&[0, 0, 9, b'x']);
+        // Times: short stamps and a truncated table.
+        ridge.times(&[0b0000_0111, 123, 1, 2, 3, 4, 5, 0]);
+        assert!(ridge.created.is_some());
+        ridge.times(&[0x80]); // long flag, no stamps
+        ridge.times(&[]);
+    }
 }

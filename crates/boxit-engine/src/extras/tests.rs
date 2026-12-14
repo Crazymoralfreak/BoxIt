@@ -106,6 +106,57 @@ fn two_archives_are_compared_by_name_size_and_crc() {
 }
 
 #[test]
+fn convert_refuses_same_path_unwritable_format_and_empty_archives() {
+    let root = TempDir::new().unwrap();
+    let zip = packed(root.path(), "notes.zip", ArchiveFormat::Zip);
+    let error = convert(
+        &ConvertRequest {
+            source: zip.clone(),
+            destination: zip.clone(),
+            options: CreateOptions::new(ArchiveFormat::SevenZ),
+            overwrite: false,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "sameAsSource");
+
+    let error = convert(
+        &ConvertRequest {
+            source: zip.clone(),
+            destination: root.path().join("out.rar"),
+            options: CreateOptions::new(ArchiveFormat::Rar),
+            overwrite: false,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "cannotCreate");
+
+    // Overwrite an existing destination.
+    let seven = root.path().join("notes.7z");
+    fs::write(&seven, b"old").unwrap();
+    let created = convert(
+        &ConvertRequest {
+            source: zip,
+            destination: seven.clone(),
+            options: CreateOptions {
+                level: Level::Store,
+                ..CreateOptions::new(ArchiveFormat::SevenZ)
+            },
+            overwrite: true,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert_eq!(created.files, 3);
+    assert!(fs::metadata(&seven).unwrap().len() > 3);
+}
+
+#[test]
 fn a_sample_estimates_the_whole_set() {
     let root = TempDir::new().unwrap();
     let folder = root.path().join("docs");

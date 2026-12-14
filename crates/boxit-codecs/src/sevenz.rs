@@ -1433,3 +1433,115 @@ impl<W: Write + Seek + Send> ArchiveWriter for SevenZCreator<W> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn errors_of_the_library_keep_their_meaning() {
+        assert_eq!(convert(SzError::PasswordRequired).code, "passwordRequired");
+        assert_eq!(
+            convert(SzError::UnsupportedCompressionMethod(String::from("XYZ"))).code,
+            "unsupportedMethod"
+        );
+        assert_eq!(
+            convert(SzError::Unsupported(Cow::Borrowed("solid"))).code,
+            "unsupportedArchive"
+        );
+        let version = convert(SzError::UnsupportedVersion { major: 1, minor: 9 });
+        assert_eq!(version.code, "unsupportedArchive");
+        assert!(version.params["detail"].contains("1.9"));
+        assert_eq!(
+            convert(SzError::MaxMemLimited {
+                max_kb: 1,
+                actaul_kb: 64,
+            })
+            .code,
+            "notEnoughMemory"
+        );
+        assert_eq!(
+            convert(SzError::Io(
+                io::ErrorKind::NotFound.into(),
+                Cow::Borrowed("")
+            ))
+            .code,
+            "notFound"
+        );
+        assert_eq!(convert(SzError::Other(Cow::Borrowed("x"))).code, "damaged");
+        assert_eq!(
+            write_error(SzError::ChecksumVerificationFailed).code,
+            "internal"
+        );
+        assert_eq!(
+            write_error(SzError::Io(
+                io::ErrorKind::BrokenPipe.into(),
+                Cow::Borrowed("")
+            ))
+            .code,
+            "io"
+        );
+        assert_eq!(
+            copy_error(SzError::Other(Cow::Borrowed("bad block"))).code,
+            "damaged"
+        );
+        assert_eq!(copy_error(SzError::PasswordRequired).code, "internal");
+    }
+
+    #[test]
+    fn coder_names_and_dictionaries_are_recognized() {
+        assert_eq!(
+            coder_name(EncoderMethod::ID_COPY).as_deref(),
+            Some(Method::Store.name())
+        );
+        assert_eq!(coder_name(EncoderMethod::ID_AES256_SHA256), None);
+        assert_eq!(
+            coder_name(EncoderMethod::ID_DEFLATE).as_deref(),
+            Some(Method::Deflate.name())
+        );
+        assert_eq!(
+            coder_name(EncoderMethod::ID_DEFLATE64).as_deref(),
+            Some(Method::Deflate64.name())
+        );
+        assert_eq!(
+            coder_name(EncoderMethod::ID_ZSTD).as_deref(),
+            Some(Method::Zstd.name())
+        );
+        assert!(coder_name(&[0xEE, 0xFF]).unwrap().contains("EE"));
+        assert_eq!(lzma2_dictionary(40), u64::from(u32::MAX));
+        assert_eq!(lzma2_dictionary(24), 2u64 << (12 + 11));
+        assert!(lzma2_dictionary(16) < lzma2_dictionary(24));
+    }
+
+    #[test]
+    fn a_piped_reader_ends_and_reports_a_failure() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(Piece::Data(b"ab".to_vec())).unwrap();
+        tx.send(Piece::Data(b"c".to_vec())).unwrap();
+        tx.send(Piece::End).unwrap();
+        drop(tx);
+        let mut piped = Piped::new(&rx);
+        let mut out = Vec::new();
+        piped.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abc");
+        assert_eq!(piped.read(&mut [0; 4]).unwrap(), 0);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(Piece::Failed(Error::new("damaged"))).unwrap();
+        let mut piped = Piped::new(&rx);
+        assert_eq!(
+            Error::from(piped.read(&mut [0; 4]).unwrap_err()).code,
+            "damaged"
+        );
+
+        let (tx, rx) = mpsc::sync_channel::<Piece>(1);
+        drop(tx);
+        let mut piped = Piped::new(&rx);
+        assert_eq!(
+            Error::from(piped.read(&mut [0; 4]).unwrap_err()).code,
+            "internal"
+        );
+    }
+}

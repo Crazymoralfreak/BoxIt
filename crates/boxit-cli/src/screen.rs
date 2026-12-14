@@ -345,4 +345,40 @@ mod tests {
         drop(watch);
         assert_eq!(*lock(&screen.drawn), 0);
     }
+
+    #[test]
+    fn a_live_watch_draws_and_wipes_the_line() {
+        let host = Host {
+            language: String::from("en"),
+            prompts: false,
+        };
+        let screen = Screen::new(&host, true);
+        let watch = screen.watch();
+        screen.total(Some(100), None);
+        screen.advance(40);
+        screen.entry("docs/readme.txt");
+        thread::sleep(TICK + Duration::from_millis(30));
+        drop(watch);
+        assert_eq!(*lock(&screen.drawn), 0);
+    }
+
+    #[test]
+    fn wipe_clears_a_drawn_line() {
+        let mut drawn = 12usize;
+        wipe(&mut drawn);
+        assert_eq!(drawn, 0);
+        wipe(&mut drawn);
+        assert_eq!(drawn, 0);
+    }
+
+    #[test]
+    fn draw_pads_a_shorter_line() {
+        let screen = screen(false);
+        *lock(&screen.drawn) = 40;
+        screen.total(Some(10), None);
+        screen.advance(5);
+        screen.draw();
+        assert!(*lock(&screen.drawn) > 0);
+        wipe(&mut lock(&screen.drawn));
+    }
 }

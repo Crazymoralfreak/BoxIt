@@ -828,4 +828,113 @@ mod tests {
         let error = drag(&session).unwrap_err();
         assert_eq!(error.code, "notFound");
     }
+
+    #[test]
+    fn batch_and_path_operations_run_through_the_queue() {
+        let root = TempDir::new().unwrap();
+        plant(&root.path().join("docs"), &[("a.txt", "alpha")]);
+        let jobs = Jobs::new();
+        let first = root.path().join("one.zip");
+        let second = root.path().join("two.zip");
+        for destination in [&first, &second] {
+            let request = CreateRequest {
+                sources: vec![root.path().join("docs")],
+                destination: destination.clone(),
+                options: options(ArchiveFormat::Zip),
+                overwrite: false,
+                layout: Layout::Whole,
+            };
+            assert_eq!(
+                jobs.wait(create(&jobs, request)).unwrap().state,
+                JobState::Done
+            );
+        }
+
+        let tested = batch_test(&jobs, vec![first.clone(), second.clone()]);
+        assert_eq!(tested.len(), 2);
+        for id in tested {
+            let info = jobs.wait(id).unwrap();
+            assert_eq!(info.state, JobState::Done, "{:?}", info.error);
+            assert_eq!(info.result.unwrap()["files"].as_u64(), Some(1));
+        }
+
+        let out = root.path().join("batch-out");
+        let extracted = batch_extract(&jobs, vec![first.clone()], out.clone());
+        assert_eq!(extracted.len(), 1);
+        let info = jobs.wait(extracted[0]).unwrap();
+        assert_eq!(info.state, JobState::Done, "{:?}", info.error);
+        assert!(out.join("one").join("docs").join("a.txt").is_file());
+
+        let owned = extract_path(
+            &jobs,
+            second.clone(),
+            root.path().join("owned"),
+            Some(String::from("window-1")),
+        );
+        let info = jobs.wait(owned).unwrap();
+        assert_eq!(info.state, JobState::Done);
+        assert_eq!(info.owner.as_deref(), Some("window-1"));
+
+        let repaired = repair(
+            &jobs,
+            Sessions::new()
+                .open(&first, None, NameEncoding::Auto, &OpContext::silent())
+                .unwrap(),
+            root.path().join("fixed.zip"),
+            false,
+        );
+        let info = jobs.wait(repaired).unwrap();
+        assert_eq!(info.state, JobState::Done, "{:?}", info.error);
+
+        let removed = {
+            let mut archive = Archive::open(&first, boxit_codecs::OpenOptions::default()).unwrap();
+            let entries = archive.entries(&OpContext::silent()).unwrap();
+            entries
+                .iter()
+                .find(|entry| entry.meta.path.ends_with("a.txt"))
+                .unwrap()
+                .index
+        };
+        let updated = update(
+            &jobs,
+            UpdateRequest {
+                archive: first.clone(),
+                destination: first.clone(),
+                removed: [removed].into(),
+                renamed: std::collections::BTreeMap::default(),
+                added: Vec::new(),
+                replaced: Vec::new(),
+            },
+            boxit_codecs::OpenOptions::default(),
+        );
+        let info = jobs.wait(updated).unwrap();
+        assert_eq!(info.state, JobState::Done, "{:?}", info.error);
+
+        let form: CreateForm = serde_json::from_str(
+            r#"{
+                "sources": ["x"],
+                "destination": "y.7z",
+                "format": "7z",
+                "volume": 65536,
+                "selfExtracting": true
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(form.request().layout, Layout::SelfExtracting(_)));
+        let form: CreateForm = serde_json::from_str(
+            r#"{"sources":["x"],"destination":"y.zip","format":"zip","volume":65536}"#,
+        )
+        .unwrap();
+        assert!(matches!(form.request().layout, Layout::Volumes(65536)));
+    }
+
+    #[test]
+    fn drag_finish_reports_cancellation_when_the_job_never_finishes() {
+        let jobs = Jobs::new();
+        let drag = Drag {
+            job: 9_999_999,
+            folder: PathBuf::from("nowhere"),
+        };
+        assert_eq!(drag_finish(&jobs, &drag).unwrap_err().code, "cancelled");
+    }
 }

@@ -125,3 +125,91 @@ pub(crate) fn find(source: &Source) -> Result<Option<Pasted>> {
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+
+    /// A minimal PE image; `archive` is pasted at `at`, or after the
+    /// aligned end of the program when `at` is `None`.
+    fn pe(archive: &[u8], at: Option<usize>, sections: u16, optional: u16) -> Vec<u8> {
+        let e_lfanew = 64u32;
+        let table = e_lfanew as usize + 24 + optional as usize;
+        let end = table + sections as usize * 40;
+        let payload = end.max(512);
+        let paste = at.unwrap_or(payload);
+        let mut bytes = vec![0u8; paste + archive.len()];
+        bytes[0] = b'M';
+        bytes[1] = b'Z';
+        bytes[0x3C..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        bytes[70..72].copy_from_slice(&sections.to_le_bytes());
+        bytes[84..86].copy_from_slice(&optional.to_le_bytes());
+        if optional >= 0x28 {
+            // FileAlignment of 512.
+            bytes[e_lfanew as usize + 24 + 0x24..][..4].copy_from_slice(&512u32.to_le_bytes());
+        }
+        if sections > 0 {
+            // One section that ends where the program payload ends.
+            let raw_size = (payload - 512) as u32;
+            bytes[table + 16..table + 20].copy_from_slice(&raw_size.to_le_bytes());
+            bytes[table + 20..table + 24].copy_from_slice(&512u32.to_le_bytes());
+        }
+        bytes[paste..paste + archive.len()].copy_from_slice(archive);
+        bytes
+    }
+
+    #[test]
+    fn a_program_with_a_zip_or_7z_after_it_is_found() {
+        let zip = b"PK\x03\x04rest";
+        let seven = b"\x37\x7A\xBC\xAF\x27\x1Crest";
+        for (archive, format) in [
+            (zip.as_slice(), ArchiveFormat::Zip),
+            (seven.as_slice(), ArchiveFormat::SevenZ),
+        ] {
+            let bytes = pe(archive, None, 0, 0);
+            let found = find(&Source::memory("a.exe", bytes)).unwrap().unwrap();
+            assert_eq!(found.format, format);
+            assert!(found.offset > 0);
+        }
+        // Past the aligned end, inside the pad the header does not describe.
+        let bytes = pe(zip, Some(520), 0, 0xE0);
+        let found = find(&Source::memory("a.exe", bytes)).unwrap().unwrap();
+        assert_eq!((found.format, found.offset), (ArchiveFormat::Zip, 520));
+    }
+
+    #[test]
+    fn what_is_not_a_pasted_archive_is_left_alone() {
+        assert!(find(&Source::memory("tiny", vec![0; 32]))
+            .unwrap()
+            .is_none());
+        let mut bytes = pe(b"PK\x03\x04", None, 0, 0);
+        bytes[0] = b'X';
+        assert!(find(&Source::memory("a.exe", bytes)).unwrap().is_none());
+        // e_lfanew too small or past the file.
+        let mut bytes = pe(b"PK\x03\x04", None, 0, 0);
+        bytes[0x3C..0x40].copy_from_slice(&32u32.to_le_bytes());
+        assert!(find(&Source::memory("a.exe", bytes)).unwrap().is_none());
+        let mut bytes = pe(b"PK\x03\x04", None, 0, 0);
+        bytes[0x3C..0x40].copy_from_slice(&10_000u32.to_le_bytes());
+        assert!(find(&Source::memory("a.exe", bytes)).unwrap().is_none());
+        // Not a PE after the DOS stub.
+        let mut bytes = pe(b"PK\x03\x04", None, 0, 0);
+        bytes[64] = b'X';
+        assert!(find(&Source::memory("a.exe", bytes)).unwrap().is_none());
+        // Too many sections, or a short section table.
+        assert!(
+            find(&Source::memory("a.exe", pe(b"PK\x03\x04", None, 97, 0)))
+                .unwrap()
+                .is_none()
+        );
+        let short = pe(b"PK\x03\x04", Some(200), 2, 0);
+        assert!(find(&Source::memory("a.exe", short[..180].to_vec()))
+            .unwrap()
+            .is_none());
+        // A program with nothing recognizable after it.
+        let bare = pe(b"not an archive", None, 0, 0);
+        assert!(find(&Source::memory("a.exe", bare)).unwrap().is_none());
+    }
+}

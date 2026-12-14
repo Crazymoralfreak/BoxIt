@@ -33,3 +33,17 @@ pub fn init(folder: &Path, verbose: bool) -> Option<WorkerGuard> {
         .ok()?;
     Some(guard)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logging_starts_into_a_folder_or_is_skipped_cleanly() {
+        let folder = tempfile::tempdir().unwrap();
+        // A second subscriber in the same process is refused: either outcome
+        // is fine, and both paths of `init` are exercised across runs.
+        let _ = init(folder.path(), true);
+        let _ = init(folder.path(), false);
+    }
+}

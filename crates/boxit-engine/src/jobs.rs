@@ -1286,5 +1286,111 @@ mod tests {
         meter.tick(5000, false);
         assert_eq!((meter.worked, meter.speed()), (worked, Some(100)));
         assert_eq!(meter.bytes, 5000);
+        meter.tick(5100, true);
+        assert!(meter.speed().is_some());
+    }
+
+    #[test]
+    fn cancel_all_stops_every_unfinished_job_and_default_builds() {
+        let jobs = Jobs::default();
+        let (release, wait_release) = channel::<()>();
+        let first = jobs.spawn(JobKind::Test, "a.zip", None, move |_| {
+            let _ = wait_release.recv();
+            Ok(Value::Null)
+        });
+        let second = jobs.spawn(JobKind::Test, "b.zip", None, |_| Ok(Value::Null));
+        jobs.cancel_all();
+        release.send(()).ok();
+        assert!(matches!(
+            jobs.wait(first).unwrap().state,
+            JobState::Cancelled | JobState::Done
+        ));
+        assert_eq!(jobs.wait(second).unwrap().state, JobState::Cancelled);
+        assert!(!jobs.answer(first, 1, Reply::Password { password: None }));
+        jobs.set_paused(first, true);
+        jobs.set_paused(9_999, false);
+    }
+
+    #[test]
+    fn finalizing_resets_progress_for_a_repack_and_conflict_choices_map() {
+        let jobs = Jobs::new();
+        let id = jobs.spawn(JobKind::Update, "a.zip", None, |ticket| {
+            let ctx = ticket.context(Budget::with_threads(1));
+            ctx.progress.total(Some(10), Some(1));
+            ctx.progress.advance(10);
+            ctx.progress.finalizing(1);
+            ctx.progress.total(Some(20), Some(2));
+            let conflict = Conflict {
+                path: String::from("a.txt"),
+                existing_size: 1,
+                existing_modified: None,
+                entry: EntryMeta::file("a.txt", 2),
+            };
+            let skip = ctx.interaction.conflict(&conflict);
+            let overwrite = ctx.interaction.conflict(&conflict);
+            let rename = ctx.interaction.conflict(&conflict);
+            let cancel = ctx.interaction.conflict(&conflict);
+            Ok(json!({
+                "skip": format!("{skip:?}"),
+                "overwrite": format!("{overwrite:?}"),
+                "rename": format!("{rename:?}"),
+                "cancel": format!("{cancel:?}"),
+            }))
+        });
+        let answer = |choice, all| {
+            let asked = question(&jobs, id);
+            let Question::Conflict { id: qid, .. } = asked else {
+                panic!("{asked:?}");
+            };
+            assert!(jobs.answer(id, qid, Reply::Conflict { choice, all }));
+        };
+        answer(ConflictChoice::Skip, false);
+        answer(ConflictChoice::Overwrite, false);
+        answer(ConflictChoice::Rename, false);
+        answer(ConflictChoice::Cancel, false);
+        let info = jobs.wait(id).unwrap();
+        assert_eq!(info.state, JobState::Done);
+        assert_eq!(
+            info.result,
+            Some(json!({
+                "skip": "Skip",
+                "overwrite": "Overwrite",
+                "rename": "Rename",
+                "cancel": "Cancel",
+            }))
+        );
+    }
+
+    #[test]
+    fn skip_all_and_overwrite_all_answers_are_honoured() {
+        let jobs = Jobs::new();
+        let id = jobs.spawn(JobKind::Extract, "a.zip", None, |ticket| {
+            let ctx = ticket.context(Budget::with_threads(1));
+            let conflict = Conflict {
+                path: String::from("a.txt"),
+                existing_size: 1,
+                existing_modified: None,
+                entry: EntryMeta::file("a.txt", 2),
+            };
+            Ok(json!({
+                "skip": format!("{:?}", ctx.interaction.conflict(&conflict)),
+                "overwrite": format!("{:?}", ctx.interaction.conflict(&conflict)),
+            }))
+        });
+        for (choice, all) in [
+            (ConflictChoice::Skip, true),
+            (ConflictChoice::Overwrite, true),
+        ] {
+            let asked = question(&jobs, id);
+            let Question::Conflict { id: qid, .. } = asked else {
+                panic!("{asked:?}");
+            };
+            assert!(jobs.answer(id, qid, Reply::Conflict { choice, all }));
+        }
+        let info = jobs.wait(id).unwrap();
+        assert_eq!(
+            info.result,
+            Some(json!({ "skip": "SkipAll", "overwrite": "OverwriteAll" }))
+        );
     }
 }

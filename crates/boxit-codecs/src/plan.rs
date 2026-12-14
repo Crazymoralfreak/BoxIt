@@ -282,5 +282,51 @@ mod tests {
             method(&CreateOptions::new(ArchiveFormat::SevenZ)),
             Method::Lzma2
         );
+        assert_eq!(
+            method(&CreateOptions::new(ArchiveFormat::BoxIt)),
+            Method::Hybrid
+        );
+    }
+
+    #[test]
+    fn boxit_and_level_estimates_cover_the_worker_and_window_paths() {
+        let tight = budget(8, SLOT - 1);
+        assert_eq!(boxit_workers(tight), 0);
+        assert_eq!(
+            memory_to_create(&CreateOptions::new(ArchiveFormat::BoxIt), tight),
+            SLOT
+        );
+        let ok = budget(4, 64 * MIB);
+        assert!(boxit_workers(ok) >= 1);
+        assert!(memory_to_create(&CreateOptions::new(ArchiveFormat::BoxIt), ok) >= SLOT);
+        for level in Level::ALL {
+            assert!(ppmd_memory(level) >= 16 * MIB);
+            assert!(ppmd_order(level) >= 4);
+            let mut options = CreateOptions::new(ArchiveFormat::Zst);
+            options.level = level;
+            assert!(memory_to_create(&options, ok) > 0);
+            options.dictionary = Some(MIB);
+            assert!(memory_to_create(&options, ok) > 0);
+            options.format = ArchiveFormat::Bz2;
+            assert!(memory_to_create(&options, ok) > 0);
+            options.format = ArchiveFormat::Lz4;
+            assert!(memory_to_create(&options, ok) > 0);
+            options.format = ArchiveFormat::Gz;
+            assert!(memory_to_create(&options, ok) > 0);
+        }
+        let mut zip = CreateOptions::new(ArchiveFormat::Zip);
+        zip.method = Some(Method::Deflate64);
+        assert_eq!(memory_to_create(&zip, ok), 4 * 3 * MIB + 8 * MIB);
+        zip.method = Some(Method::Store);
+        zip.level = Level::Normal;
+        // Store is forced only by Level::Store; an explicit Store method still counts.
+        assert_eq!(method(&zip), Method::Store);
+        assert_eq!(memory_to_create(&zip, ok), 8 * MIB);
+        zip.method = Some(Method::Ppmd);
+        zip.level = Level::Ultra;
+        assert_eq!(
+            memory_to_create(&zip, ok),
+            4 * ppmd_memory(Level::Ultra) + 8 * MIB
+        );
     }
 }

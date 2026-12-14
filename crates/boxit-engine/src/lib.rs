@@ -176,4 +176,26 @@ mod tests {
         let engine = Engine::open(Paths::at(folder.path())).unwrap();
         assert!(text::known_language(&engine.language()));
     }
+
+    #[test]
+    fn identical_settings_are_not_written_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let engine = Engine::open(Paths::at(folder.path())).unwrap();
+        let first = engine.settings();
+        let again = engine.set_settings(first.clone()).unwrap();
+        assert_eq!(again, first);
+        let stamped = fs::metadata(engine.paths.settings())
+            .unwrap()
+            .modified()
+            .ok();
+        let third = engine.set_settings(first).unwrap();
+        assert_eq!(third.theme, Theme::System);
+        if let Some(before) = stamped {
+            let after = fs::metadata(engine.paths.settings())
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert_eq!(before, after);
+        }
+    }
 }

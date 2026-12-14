@@ -381,4 +381,24 @@ mod tests {
         assert!(*lock(&screen.drawn) > 0);
         wipe(&mut lock(&screen.drawn));
     }
+
+    #[test]
+    fn a_quiet_screen_does_not_keep_the_entry_name() {
+        let screen = screen(false);
+        screen.entry("docs/readme.txt");
+        assert!(lock(&screen.entry).is_empty());
+        screen.total(None, Some(1));
+        assert_eq!(screen.total.load(Ordering::Relaxed), UNKNOWN);
+    }
+
+    #[test]
+    fn a_second_password_question_is_the_retry() {
+        let screen = screen(false);
+        let request = PasswordRequest {
+            archive: String::from("a.zip"),
+            entry: Some(String::from("secret.txt")),
+            retry: true,
+        };
+        assert_eq!(screen.password(&request), None);
+    }
 }

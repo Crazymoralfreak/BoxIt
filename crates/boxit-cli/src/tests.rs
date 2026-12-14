@@ -38,6 +38,13 @@ fn text_of(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+/// A one-line file, and the path the commands take.
+fn note(root: &Path, name: &str, body: &str) -> String {
+    let path = root.join(name);
+    fs::write(&path, body).unwrap();
+    text_of(&path).to_owned()
+}
+
 /// A folder `project` with files in it, under `root`.
 fn plant(root: &Path) -> String {
     let project = root.join("project");
@@ -112,6 +119,10 @@ fn help_is_not_a_failure_and_nonsense_is() {
     assert!(parse(&["boxit", "create", "a.zip", "x", "-p", "1", "--ask-password"]).use_stderr());
     assert!(parse(&["boxit", "create", "a.exe", "x", "--sfx", "--volume", "10m"]).use_stderr());
     assert!(parse(&["boxit", "list", "a.zip", "--encoding", "klingon"]).use_stderr());
+    assert!(parse(&["boxit", "password", "--length", "nope"]).use_stderr());
+    assert!(parse(&["boxit", "bench", "--set", "nope"]).use_stderr());
+    assert!(parse(&["boxit", "estimate", "x", "--format", "nope"]).use_stderr());
+    assert!(parse(&["boxit", "batch", "pack", "a.zip"]).use_stderr());
 }
 
 #[test]
@@ -929,5 +940,494 @@ fn test_and_extract_take_selected_paths() {
             ]
         ),
         EXIT_OK
+    );
+}
+
+#[test]
+fn convert_uses_a_password_refuses_an_unnamed_format_and_overwrites() {
+    let root = TempDir::new().unwrap();
+    let file = note(root.path(), "note.txt", "secret text");
+    let zip = root.path().join("secret.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&zip),
+            &file,
+            "-p",
+            "secret",
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let seven = root.path().join("secret.7z");
+    // An empty password is the same as none, and this archive needs one.
+    assert_eq!(
+        boxit(&["convert", text_of(&zip), text_of(&seven), "-p", ""]),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "convert",
+                text_of(&zip),
+                text_of(&seven),
+                "-p",
+                "nope",
+                "--level",
+                "store"
+            ]
+        ),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        boxit(&[
+            "convert",
+            text_of(&zip),
+            text_of(&seven),
+            "-p",
+            "secret",
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    assert!(seven.is_file());
+    // The new archive is already there.
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "convert",
+                text_of(&zip),
+                text_of(&seven),
+                "-p",
+                "secret",
+                "--level",
+                "store"
+            ]
+        ),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        boxit(&[
+            "convert",
+            text_of(&zip),
+            text_of(&seven),
+            "-p",
+            "secret",
+            "--level",
+            "store",
+            "--overwrite"
+        ]),
+        EXIT_OK
+    );
+
+    let nameless = root.path().join("secret.bin");
+    assert_eq!(
+        boxit(&["convert", text_of(&zip), text_of(&nameless), "-p", "secret"]),
+        EXIT_FAILED
+    );
+    assert!(!nameless.exists());
+    let hybrid = root.path().join("secret.boxit");
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "convert",
+                text_of(&zip),
+                text_of(&hybrid),
+                "-p",
+                "secret",
+                "--level",
+                "fast"
+            ]
+        ),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        boxit(&[
+            "convert",
+            text_of(&zip),
+            text_of(&zip),
+            "--format",
+            "zip",
+            "-p",
+            "secret"
+        ]),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        boxit(&[
+            "convert",
+            text_of(&root.path().join("missing.zip")),
+            text_of(&root.path().join("out.7z"))
+        ]),
+        EXIT_FAILED
+    );
+
+    let plain = root.path().join("plain.zip");
+    let plain_out = root.path().join("plain.7z");
+    assert_eq!(
+        boxit(&["create", text_of(&plain), &file, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "convert",
+                text_of(&plain),
+                text_of(&plain_out),
+                "-p",
+                "",
+                "--level",
+                "store"
+            ]
+        ),
+        EXIT_OK
+    );
+    assert!(plain_out.is_file());
+}
+
+#[test]
+fn diff_names_what_is_only_on_one_side_and_what_changed() {
+    let root = TempDir::new().unwrap();
+    let left_dir = root.path().join("left");
+    let right_dir = root.path().join("right");
+    fs::create_dir_all(&left_dir).unwrap();
+    fs::create_dir_all(&right_dir).unwrap();
+    fs::write(left_dir.join("same.txt"), b"same").unwrap();
+    fs::write(right_dir.join("same.txt"), b"same").unwrap();
+    fs::write(left_dir.join("only-left.txt"), b"L").unwrap();
+    fs::write(right_dir.join("only-right.txt"), b"R").unwrap();
+    fs::write(left_dir.join("changed.txt"), b"aaa").unwrap();
+    fs::write(right_dir.join("changed.txt"), b"bbb").unwrap();
+    let left = root.path().join("left.zip");
+    let right = root.path().join("right.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&left),
+            text_of(&left_dir),
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&right),
+            text_of(&right_dir),
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed("en", &["diff", text_of(&left), text_of(&right)]),
+        EXIT_OK
+    );
+    assert_eq!(boxit(&["diff", text_of(&left), text_of(&right)]), EXIT_OK);
+    assert_eq!(
+        typed(
+            "ru",
+            &[
+                "diff",
+                text_of(&left),
+                text_of(&root.path().join("missing.zip"))
+            ]
+        ),
+        EXIT_FAILED
+    );
+}
+
+#[test]
+fn find_reads_a_regular_expression_and_rejects_a_broken_one() {
+    let root = TempDir::new().unwrap();
+    let file = note(root.path(), "note.txt", "hello");
+    let zip = root.path().join("notes.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&zip), &file, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(boxit(&["find", text_of(&zip), "re:note"]), EXIT_OK);
+    assert_eq!(typed("ru", &["find", text_of(&zip), "re:^note"]), EXIT_OK);
+    assert_eq!(typed("en", &["find", text_of(&zip), "note"]), EXIT_OK);
+    assert_eq!(boxit(&["find", text_of(&zip), "re:["]), EXIT_FAILED);
+    assert_eq!(typed("en", &["find", text_of(&zip), "re:(?P"]), EXIT_FAILED);
+    assert_eq!(
+        boxit(&["find", text_of(&root.path().join("missing.zip")), "note"]),
+        EXIT_FAILED
+    );
+}
+
+#[test]
+fn estimate_rejects_nothing_and_a_level_on_boxit() {
+    let root = TempDir::new().unwrap();
+    let empty = root.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    assert_eq!(boxit(&["estimate", text_of(&empty)]), EXIT_FAILED);
+    assert_eq!(
+        typed("en", &["estimate", text_of(&empty), "--format", "7z"]),
+        EXIT_FAILED
+    );
+    let missing = root.path().join("missing.txt");
+    assert_eq!(
+        boxit(&["estimate", text_of(&missing), "--format", "zip"]),
+        EXIT_FAILED
+    );
+    let file = note(root.path(), "note.txt", "hello hello hello");
+    assert_eq!(
+        boxit(&["estimate", &file, "--format", "boxit", "--level", "fast"]),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        typed(
+            "ru",
+            &["estimate", &file, "--format", "zip", "--level", "store"]
+        ),
+        EXIT_OK
+    );
+}
+
+#[test]
+fn batch_tests_every_archive_and_extracts_into_named_folders() {
+    let root = TempDir::new().unwrap();
+    let a_file = note(root.path(), "a.txt", "A");
+    let b_file = note(root.path(), "b.txt", "B");
+    let a = root.path().join("a.zip");
+    let b = root.path().join("b.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&a), &a_file, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        boxit(&["create", text_of(&b), &b_file, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed("en", &["batch", "test", text_of(&a), text_of(&b)]),
+        EXIT_OK
+    );
+    let out = root.path().join("out");
+    assert_eq!(
+        typed(
+            "ru",
+            &[
+                "batch",
+                "extract",
+                text_of(&a),
+                text_of(&b),
+                "-o",
+                text_of(&out)
+            ]
+        ),
+        EXIT_OK
+    );
+    assert_eq!(fs::read(out.join("a").join("a.txt")).unwrap(), b"A");
+    assert_eq!(fs::read(out.join("b").join("b.txt")).unwrap(), b"B");
+
+    let broken = root.path().join("broken.zip");
+    fs::write(&broken, b"PK\x03\x04not-a-real-archive").unwrap();
+    assert_eq!(boxit(&["batch", "test", text_of(&broken)]), EXIT_FAILED);
+    assert_eq!(
+        boxit(&["batch", "test", text_of(&root.path().join("nope.zip"))]),
+        EXIT_FAILED
+    );
+    assert_eq!(typed("en", &["batch", "extract", text_of(&b)]), EXIT_FAILED);
+}
+
+#[test]
+fn repair_names_what_was_lost_and_what_stayed_locked() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("set");
+    fs::create_dir_all(folder.join("docs")).unwrap();
+    fs::write(folder.join("docs").join("left.txt"), b"left").unwrap();
+    fs::write(
+        folder.join("docs").join("right.txt"),
+        b"BREAK-THIS-FILE-MARKER",
+    )
+    .unwrap();
+    let torn = root.path().join("torn.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&torn),
+            text_of(&folder),
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let mut bytes = fs::read(&torn).unwrap();
+    let mark = b"BREAK-THIS-FILE-MARKER";
+    let place = bytes
+        .windows(mark.len())
+        .position(|window| window == mark)
+        .unwrap();
+    bytes[place] ^= 0x01;
+    fs::write(&torn, &bytes).unwrap();
+    let fixed = root.path().join("fixed.zip");
+    assert_eq!(
+        typed("en", &["repair", text_of(&torn), "-o", text_of(&fixed)]),
+        EXIT_PARTIAL
+    );
+    assert!(fixed.is_file());
+    assert_eq!(fs::read(&torn).unwrap(), bytes);
+
+    let locked = root.path().join("locked.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&locked),
+            text_of(&folder),
+            "-p",
+            "secret",
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let blocked = root.path().join("blocked.zip");
+    fs::write(&blocked, b"keep").unwrap();
+    assert_eq!(
+        boxit(&["repair", text_of(&locked), "-o", text_of(&blocked)]),
+        EXIT_FAILED
+    );
+    assert_eq!(fs::read(&blocked).unwrap(), b"keep");
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "repair",
+                text_of(&locked),
+                "-o",
+                text_of(&blocked),
+                "--overwrite"
+            ]
+        ),
+        EXIT_OK
+    );
+    assert_ne!(fs::read(&blocked).unwrap(), b"keep");
+}
+
+#[test]
+fn an_update_writes_a_copy_and_opens_a_locked_archive() {
+    let root = TempDir::new().unwrap();
+    let file = note(root.path(), "note.txt", "one");
+    let archive = root.path().join("notes.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&archive), &file, "--level", "store"]),
+        EXIT_OK
+    );
+    let before = fs::read(&archive).unwrap();
+    let copy = root.path().join("copy.zip");
+    assert_eq!(
+        boxit(&[
+            "update",
+            text_of(&archive),
+            "--delete",
+            "note.txt",
+            "-o",
+            text_of(&copy)
+        ]),
+        EXIT_OK
+    );
+    assert_eq!(fs::read(&archive).unwrap(), before);
+    assert!(copy.is_file());
+    assert_eq!(boxit(&["test", text_of(&copy)]), EXIT_OK);
+
+    // Names of a zip stay visible, so a delete copies what remains. The
+    // password is still read: an empty one is dropped, a real one is kept.
+    let locked = root.path().join("locked.zip");
+    let again = root.path().join("again.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&locked),
+            &file,
+            "-p",
+            "secret",
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    fs::copy(&locked, &again).unwrap();
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "update",
+                text_of(&locked),
+                "--delete",
+                "note.txt",
+                "-p",
+                "secret"
+            ]
+        ),
+        EXIT_OK
+    );
+    assert_eq!(
+        boxit(&["update", text_of(&again), "--delete", "note.txt", "-p", ""]),
+        EXIT_OK
+    );
+}
+
+#[test]
+fn a_self_extracting_archive_needs_its_module() {
+    let root = TempDir::new().unwrap();
+    let file = note(root.path(), "note.txt", "packed");
+    let archive = root.path().join("pack.zip");
+    let code = typed(
+        "en",
+        &[
+            "create",
+            text_of(&archive),
+            &file,
+            "--sfx",
+            "--level",
+            "store",
+        ],
+    );
+    let exe = archive.with_extension("exe");
+    match code {
+        EXIT_OK => assert!(exe.is_file()),
+        EXIT_FAILED => assert!(!exe.exists()),
+        other => panic!("unexpected exit {other}"),
+    }
+}
+
+#[test]
+fn the_corpus_is_described_for_a_person_and_a_blocked_folder_fails() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("corpus");
+    assert_eq!(
+        typed(
+            "en",
+            &["bench", "--corpus", text_of(&folder), "--set", "mixed"]
+        ),
+        EXIT_OK
+    );
+    assert!(folder.join("mixed").is_dir());
+
+    let blocker = root.path().join("blocker");
+    fs::write(&blocker, b"x").unwrap();
+    assert_eq!(
+        boxit(&[
+            "bench",
+            "--folder",
+            text_of(&blocker),
+            "-f",
+            "zip",
+            "--set",
+            "mixed",
+            "--runs",
+            "1"
+        ]),
+        EXIT_FAILED
     );
 }

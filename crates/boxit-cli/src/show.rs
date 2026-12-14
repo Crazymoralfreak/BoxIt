@@ -272,4 +272,10 @@ mod tests {
         };
         listing("en", &shown);
     }
+
+    #[test]
+    fn json_that_cannot_be_encoded_is_reported() {
+        print_json(&f64::NAN);
+        print_json(&f64::INFINITY);
+    }
 }

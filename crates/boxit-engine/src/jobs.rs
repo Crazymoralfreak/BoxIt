@@ -1346,4 +1346,125 @@ mod tests {
             assert_eq!(info.result, Some(json!(expected)));
         }
     }
+
+    fn finished(id: u64) -> JobInfo {
+        JobInfo {
+            id,
+            owner: None,
+            kind: JobKind::Test,
+            archive: String::from("a.zip"),
+            target: None,
+            state: JobState::Done,
+            bytes_done: 0,
+            bytes_total: None,
+            entries_done: 0,
+            entries_total: None,
+            current: String::new(),
+            file_bytes_done: 0,
+            file_bytes_total: None,
+            active_files: 0,
+            elapsed_seconds: 0,
+            finalizing: false,
+            speed: None,
+            eta_seconds: None,
+            question: None,
+            error: None,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn old_finished_jobs_are_dropped_and_a_missing_one_cannot_be_finished() {
+        let mut state = State::default();
+        let total = FINISHED_KEPT + 2;
+        for id in 1..=total as u64 {
+            state.jobs.insert(
+                id,
+                Entry {
+                    info: finished(id),
+                    control: Control::new(),
+                    answer: None,
+                },
+            );
+            state.order.push(id);
+        }
+        prune(&mut state);
+        assert_eq!(state.jobs.len(), FINISHED_KEPT);
+        assert!(!state.jobs.contains_key(&1));
+        assert!(state.jobs.contains_key(&(total as u64)));
+
+        let jobs = Jobs::new();
+        jobs.cancel(u64::MAX);
+        finish(&jobs.shared, 404, Err(Error::new("internal")));
+        assert_eq!(jobs.list().len(), 0);
+        let ticket = Arc::new(Ticket {
+            id: 7,
+            shared: Arc::clone(&jobs.shared),
+            control: Control::new(),
+            bytes: AtomicU64::new(0),
+            counters: Mutex::new(Counters::default()),
+            asking: Mutex::new(()),
+        });
+        refresh(&ticket, &mut Meter::new());
+    }
+
+    #[test]
+    fn a_cancelled_job_does_not_ask_and_a_finalizing_one_does_not_pause() {
+        let jobs = Jobs::new();
+        let id = jobs.spawn(JobKind::Extract, "a.zip", None, |ticket| {
+            ticket.control().cancel();
+            let ctx = ticket.context(Budget::with_threads(1));
+            let request = PasswordRequest {
+                archive: String::from("a.zip"),
+                entry: None,
+                retry: false,
+            };
+            assert!(ctx.interaction.password(&request).is_none());
+            Err(Error::cancelled())
+        });
+        assert_eq!(jobs.wait(id).unwrap().state, JobState::Cancelled);
+
+        let (started, wait_started) = channel();
+        let id = jobs.spawn(JobKind::Extract, "b.zip", None, move |ticket| {
+            let ctx = ticket.context(Budget::with_threads(1));
+            ctx.progress.finalizing(1);
+            let _ = started.send(());
+            loop {
+                ticket.control().checkpoint()?;
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        wait_started.recv().unwrap();
+        jobs.set_paused(id, true);
+        let info = jobs.get(id).unwrap();
+        assert_eq!(info.state, JobState::Running);
+        assert!(info.finalizing);
+        jobs.cancel(id);
+        assert_eq!(jobs.wait(id).unwrap().state, JobState::Cancelled);
+    }
+
+    #[test]
+    fn dropping_the_question_cancels_the_wait_for_an_answer() {
+        let jobs = Jobs::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let id = jobs.spawn(JobKind::Extract, "a.zip", None, move |ticket| {
+            let ctx = ticket.context(Budget::with_threads(1));
+            let request = PasswordRequest {
+                archive: String::from("a.zip"),
+                entry: None,
+                retry: false,
+            };
+            assert!(ctx.interaction.password(&request).is_none());
+            flag.store(true, Ordering::SeqCst);
+            Ok(Value::Null)
+        });
+        question(&jobs, id);
+        lock(&jobs.shared.state).jobs.remove(&id);
+        while !done.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(TICK + Duration::from_millis(50));
+        assert!(jobs.get(id).is_none());
+    }
 }

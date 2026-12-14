@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
 use std::sync::atomic::Ordering;
 
 use boxit_codecs::corpus::{Scale, Set};
@@ -688,4 +689,108 @@ fn the_threads_of_the_options_overrule_the_budget() {
     let unpacked = root.path().join("unpacked");
     unpack(&destination, &unpacked);
     assert_eq!(tree(&unpacked), tree(&root.path().join("work")));
+}
+
+#[test]
+fn the_module_is_found_next_to_the_program_or_in_resources() {
+    let folder = std::env::current_exe().unwrap();
+    let folder = folder.parent().unwrap();
+    let direct = folder.join(MODULE);
+    let nested = folder.join("resources").join(MODULE);
+    let direct_existed = direct.is_file();
+    let nested_existed = nested.is_file();
+    if !direct_existed {
+        fs::write(&direct, b"module").unwrap();
+    }
+    assert_eq!(module(), direct);
+    if !direct_existed {
+        fs::remove_file(&direct).unwrap();
+        if !nested_existed {
+            fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            fs::write(&nested, b"module").unwrap();
+        }
+        assert_eq!(module(), nested);
+    }
+    if !nested_existed && nested.is_file() {
+        let _ = fs::remove_file(&nested);
+    }
+}
+
+#[test]
+fn a_self_extractor_without_its_module_is_refused() {
+    let root = TempDir::new().unwrap();
+    let source = root.path().join("a.txt");
+    fs::write(&source, b"a").unwrap();
+    let mut request = request(
+        vec![source],
+        &root.path().join("out.exe"),
+        ArchiveFormat::Zip,
+    );
+    request.layout = Layout::SelfExtracting(root.path().join("missing-sfx.exe"));
+    assert_eq!(
+        create(&request, &OpContext::silent()).unwrap_err().code,
+        "moduleMissing"
+    );
+}
+
+#[test]
+fn a_destination_without_a_name_and_a_file_read_as_a_folder_fail() {
+    match stage(Path::new(""), Path::new("no-such-boxit-archive"), false) {
+        Err(error) => assert_eq!(error.code, "badOutput"),
+        Ok(_) => panic!("expected badOutput"),
+    }
+    let root = TempDir::new().unwrap();
+    let file = root.path().join("file.txt");
+    fs::write(&file, b"x").unwrap();
+    let ctx = OpContext::silent();
+    let walk = Walk {
+        skip: &[],
+        ctx: &ctx,
+    };
+    match walk.inside(&crate::fsx::long(&file).unwrap(), "") {
+        Err(error) => assert!(error.params.contains_key("path"), "{error}"),
+        Ok(_) => panic!("expected a file-as-folder error"),
+    }
+
+    let mut ctx = OpContext::silent();
+    ctx.budget.threads = 0;
+    let gathered = gather(&[file], &[], &ctx);
+    assert!(gathered.is_err() || gathered.unwrap().files == 1);
+}
+
+#[test]
+fn a_directory_opened_as_file_content_names_itself() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("folder");
+    fs::create_dir(&dir).unwrap();
+    let disk = DiskFile {
+        path: crate::fsx::long(&dir).unwrap(),
+        name: String::from("folder"),
+        size: Some(1),
+        inputs: Arc::new(Inputs {
+            ctx: OpContext::silent(),
+            phases: Phases::default(),
+        }),
+    };
+    let opened = disk.open();
+    match opened {
+        Err(error) => assert!(error.params.contains_key("path"), "{error}"),
+        Ok(mut reader) => {
+            let error = reader.read(&mut [0; 8]).unwrap_err();
+            assert!(error.to_string().contains("folder"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn timed_output_seeks_and_writes_through_the_phases() {
+    let phases = Phases::new(true);
+    let mut output = TimedOutput {
+        inner: std::io::Cursor::new(Vec::new()),
+        phases: &phases,
+    };
+    assert_eq!(output.seek(SeekFrom::Start(2)).unwrap(), 2);
+    assert_eq!(output.write(b"xy").unwrap(), 2);
+    output.flush().unwrap();
+    assert_eq!(output.inner.into_inner(), b"\0\0xy");
 }

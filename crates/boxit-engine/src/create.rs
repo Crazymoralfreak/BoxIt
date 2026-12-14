@@ -597,4 +597,5 @@ fn phase_timing_keeps_the_archive_bytes_and_is_local_to_one_operation() {
         .diagnostic("pack")
         .unwrap()
         .contains(" pack_ns=0 "));
+    on.report("pack");
 }

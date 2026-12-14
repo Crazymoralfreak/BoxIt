@@ -277,3 +277,25 @@ fn nothing_is_written_when_no_file_can_be_read() {
     assert_eq!(fsx::existing(&destination), fsx::Existing::Nothing);
     assert_eq!(fs::read(&archive).unwrap(), bytes);
 }
+
+#[test]
+fn a_missing_archive_is_named_in_the_error() {
+    let root = TempDir::new().unwrap();
+    let source = root.path().join("missing.zip");
+    let error = repair(
+        &RepairRequest {
+            source: source.clone(),
+            destination: root.path().join("fixed.zip"),
+            overwrite: false,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "notFound");
+    assert!(error.params.contains_key("path"), "{error}");
+    assert_eq!(
+        beside(Path::new("archive")),
+        PathBuf::from("archive.repaired.zip")
+    );
+}

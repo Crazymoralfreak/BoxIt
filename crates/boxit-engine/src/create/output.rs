@@ -380,4 +380,26 @@ mod tests {
         assert!(!volumes::path(&destination, 3).exists());
         assert!(volumes::path(&destination, 5).exists());
     }
+
+    #[test]
+    fn an_empty_write_does_nothing_and_one_volume_too_many_is_refused() {
+        let folder = TempDir::new().unwrap();
+        let mut cut = Cut::new(folder.path().to_path_buf(), SIZE).unwrap();
+        assert_eq!(cut.write(&[]).unwrap(), 0);
+        cut.seek(SeekFrom::Start(SIZE * volumes::MOST)).unwrap();
+        let error = cut.write(b"x").unwrap_err();
+        assert!(error.to_string().contains("tooManyVolumes"), "{error}");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_put_back_stays_where_it_was_moved() {
+        let folder = TempDir::new().unwrap();
+        let from = folder.path().join("from.txt");
+        let to = folder.path().join("to.txt");
+        fs::write(&from, b"x").unwrap();
+        fs::rename(&from, &to).unwrap();
+        fs::create_dir(&from).unwrap();
+        undo(&[(from, to.clone())]);
+        assert_eq!(fs::read(&to).unwrap(), b"x");
+    }
 }

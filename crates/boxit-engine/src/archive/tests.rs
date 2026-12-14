@@ -631,3 +631,22 @@ fn a_selection_that_picks_nothing_is_an_error() {
         );
     }
 }
+
+#[test]
+fn the_size_is_the_file_and_a_missing_entry_is_not_read() {
+    let root = TempDir::new().unwrap();
+    let path = packed(root.path(), "photos.zip", options(ArchiveFormat::Zip));
+    let silent = OpContext::silent();
+    let mut archive = open(&path);
+    assert_eq!(archive.size(), fs::metadata(&path).unwrap().len());
+    let entries = archive.entries(&silent).unwrap();
+    let folder = entries.iter().find(|entry| entry.meta.is_dir()).unwrap();
+    match archive.read(folder.index, 8, &silent) {
+        Ok((bytes, cut)) => assert!(bytes.is_empty() && !cut),
+        Err(error) => assert_eq!(error.code, "nothingMatched"),
+    }
+    assert_eq!(
+        archive.read(u64::MAX, 8, &silent).unwrap_err().code,
+        "nothingMatched"
+    );
+}

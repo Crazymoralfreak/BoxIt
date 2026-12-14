@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use boxit_codecs::OpenOptions;
-use boxit_core::{ArchiveFormat, CreateOptions, Entry, Level, OpContext};
+use boxit_core::{ArchiveFormat, CreateOptions, Entry, EntryKind, EntryMeta, Level, OpContext};
 use tempfile::TempDir;
 
 use super::{compare, convert, estimate, find, name_matches, ConvertRequest};
@@ -176,4 +176,112 @@ fn a_sample_estimates_the_whole_set() {
     assert!(estimate.sample_bytes > 0);
     assert!(estimate.packed > 0);
     assert!(estimate.low <= estimate.packed && estimate.packed <= estimate.high);
+}
+
+#[test]
+fn comparison_names_a_difference_and_what_is_only_on_the_right() {
+    let root = TempDir::new().unwrap();
+    let left = listed(&packed(root.path(), "a.zip", ArchiveFormat::Zip));
+    let mut right = left.clone();
+    let note = right
+        .iter_mut()
+        .find(|entry| entry.meta.path.ends_with("note.txt"))
+        .unwrap();
+    note.meta.size = Some(99);
+    note.crc32 = Some(1);
+    right.push(Entry {
+        index: 99,
+        meta: EntryMeta::file("extra.txt", 3),
+        ..Entry::default()
+    });
+    let compared = compare(&left, &right);
+    assert!(compared
+        .different
+        .iter()
+        .any(|item| item.path.ends_with("note.txt")));
+    assert_eq!(compared.only_right, ["extra.txt"]);
+    assert!(name_matches("note.txt", ""));
+    assert!(!name_matches("note.txt", "re:["));
+    assert_eq!(find(&left, "").unwrap().len(), left.len());
+    assert_eq!(find(&left, "re:[").unwrap_err().code, "badPattern");
+    assert_eq!(find(&left, "*[").unwrap_err().code, "badPattern");
+}
+
+#[test]
+fn an_empty_set_and_a_small_sample_of_a_large_one_are_estimated() {
+    let root = TempDir::new().unwrap();
+    let empty = root.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    fs::write(empty.join("zero.txt"), b"").unwrap();
+    assert_eq!(
+        estimate(
+            &[empty],
+            &CreateOptions::new(ArchiveFormat::Zip),
+            &OpContext::silent(),
+        )
+        .unwrap_err()
+        .code,
+        "nothingToAdd"
+    );
+
+    let folder = root.path().join("docs");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.txt"), vec![1; 100]).unwrap();
+    fs::write(folder.join("b.bin"), vec![2; 5 * 1024 * 1024]).unwrap();
+    let estimate = estimate(
+        &[folder],
+        &CreateOptions {
+            level: Level::Store,
+            ..CreateOptions::new(ArchiveFormat::Zip)
+        },
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(estimate.sample_bytes < estimate.total_bytes);
+    assert!(estimate.sample_bytes * 5 < estimate.total_bytes);
+    assert!(estimate.low <= estimate.packed && estimate.packed <= estimate.high);
+}
+
+#[test]
+fn a_link_is_converted_without_being_read_as_a_file() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("src");
+    plant(&folder, &[("note.txt", "a note")]);
+    if crate::fsx::symlink("note.txt", &folder.join("link.txt"), false).is_err() {
+        return;
+    }
+    let source = root.path().join("notes.tar");
+    create(
+        &CreateRequest {
+            sources: vec![folder],
+            destination: source.clone(),
+            options: CreateOptions {
+                level: Level::Store,
+                ..CreateOptions::new(ArchiveFormat::Tar)
+            },
+            overwrite: false,
+            layout: Layout::Whole,
+        },
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(listed(&source)
+        .iter()
+        .any(|entry| entry.meta.kind == EntryKind::Symlink));
+    let destination = root.path().join("notes.zip");
+    let created = convert(
+        &ConvertRequest {
+            source,
+            destination,
+            options: CreateOptions {
+                level: Level::Store,
+                ..CreateOptions::new(ArchiveFormat::Zip)
+            },
+            overwrite: false,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(created.files >= 1);
 }

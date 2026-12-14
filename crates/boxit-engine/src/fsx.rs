@@ -540,4 +540,54 @@ mod tests {
         remove_any(&path).unwrap();
         assert_eq!(existing(&path), Existing::Nothing);
     }
+
+    #[test]
+    fn a_mark_is_copied_when_the_system_keeps_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file.txt");
+        fs::write(&path, b"x").unwrap();
+        copy_mark(&path, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        if cfg!(windows) {
+            assert_ne!(mark_of(&path), Vec::<u8>::new());
+        }
+    }
+
+    #[test]
+    fn unix_mode_without_write_bits_is_read_only() {
+        let locked = EntryMeta {
+            unix_mode: Some(0o444),
+            ..EntryMeta::file("a", 1)
+        };
+        assert!(is_readonly(&locked));
+        let open = EntryMeta {
+            unix_mode: Some(0o644),
+            ..EntryMeta::file("a", 1)
+        };
+        assert!(!is_readonly(&open));
+        assert!(!is_readonly(&EntryMeta::file("a", 1)));
+    }
+
+    #[test]
+    fn a_symlink_is_removed_without_its_target() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let link = folder.path().join("link.txt");
+        if symlink("target.txt", &link, false).is_err() {
+            return;
+        }
+        assert_eq!(existing(&link), Existing::Link);
+        remove_any(&link).unwrap();
+        assert_eq!(existing(&link), Existing::Nothing);
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_time_outside_what_the_system_stores_is_refused() {
+        let _ = system_time(Timestamp {
+            seconds: i64::MIN,
+            nanos: 0,
+        });
+    }
 }

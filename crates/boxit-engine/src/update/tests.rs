@@ -296,3 +296,81 @@ fn an_experimental_boxit_archive_cannot_be_rewritten() {
         Some("boxit")
     );
 }
+
+#[test]
+fn a_missing_replacement_is_skipped_and_an_empty_repack_is_refused() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let note = index_of(&archive, "set/note.txt");
+    let fresh = root.path().join("fresh.txt");
+    fs::write(&fresh, b"fresh").unwrap();
+    let updated = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: root.path().join("next.zip"),
+            removed: std::collections::BTreeSet::new(),
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: vec![(9_999, fresh.clone()), (note, fresh)],
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(!updated.repacked);
+    assert_eq!(updated.files, 3);
+
+    let archive = packed(
+        root.path(),
+        "notes.tar.gz",
+        CreateOptions::new(ArchiveFormat::TarGz),
+    );
+    let removed = Archive::open(&archive, OpenOptions::default())
+        .unwrap()
+        .entries(&OpContext::silent())
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.index)
+        .collect();
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive,
+            removed,
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "nothingToAdd");
+}
+
+#[test]
+fn a_repack_folder_that_cannot_be_made_names_the_place() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(
+        root.path(),
+        "notes.tar.gz",
+        CreateOptions::new(ArchiveFormat::TarGz),
+    );
+    let note = index_of(&archive, "set/note.txt");
+    let blocker = root.path().join("blocker");
+    fs::write(&blocker, b"x").unwrap();
+    let error = update(
+        &UpdateRequest {
+            archive,
+            destination: blocker.join("out.tar.gz"),
+            removed: [note].into(),
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert!(error.params.contains_key("path"), "{error}");
+}

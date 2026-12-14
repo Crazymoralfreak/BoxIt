@@ -701,6 +701,10 @@ mod tests {
             listed(&index, ROOT, SortKey::Kind, false),
             ["docs", "empty", "readme.md"]
         );
+        assert_eq!(
+            listed(&index, docs, SortKey::Packed, false),
+            ["deep", "b.txt", "a.TXT"]
+        );
 
         let mut entries: Vec<Entry> = ["file10.txt", "File2.txt", "file1.txt", "b.zip", "a.zip"]
             .iter()
@@ -722,6 +726,8 @@ mod tests {
             listed(&index, ROOT, SortKey::Modified, true),
             ["file10.txt", "b.zip", "File2.txt", "file1.txt", "a.zip"]
         );
+        assert_eq!(index.path(9_999), "");
+        assert_eq!(index.order(9_999, Sort::default()), Vec::<NodeId>::new());
     }
 
     #[test]
@@ -789,6 +795,10 @@ mod tests {
         assert_eq!(
             index.pick(ROOT, &[docs]).selection,
             Selection::Indexes(vec![0, 1, 2, 3, 6])
+        );
+        assert_eq!(
+            index.pick(ROOT, &[9_999]).selection,
+            Selection::indexes(Vec::new())
         );
     }
 

@@ -77,8 +77,10 @@ jobs:
             echo "musl-gcc did not name its specs file"
             exit 1
           fi
-          printf '%s\n' '#!/bin/sh' "exec g++ \"\$@\" -specs \"$specs\"" | sudo tee /usr/local/bin/x86_64-linux-musl-g++ >/dev/null
-          sudo chmod +x /usr/local/bin/x86_64-linux-musl-g++
+          # cc looks up "musl-g++" for this target, not only the triple name.
+          printf '%s\n' '#!/bin/sh' "exec g++ \"\$@\" -specs \"$specs\"" | sudo tee /usr/local/bin/musl-g++ >/dev/null
+          sudo chmod +x /usr/local/bin/musl-g++
+          sudo ln -sfn /usr/local/bin/musl-g++ /usr/local/bin/x86_64-linux-musl-g++
 
       - uses: taiki-e/install-action@v2
         with:
@@ -112,8 +114,8 @@ jobs:
         if: matrix.target == 'rar'
         run: |
           {
-            echo "CC=x86_64-linux-musl-gcc"
-            echo "CXX=x86_64-linux-musl-g++"
+            echo "CC=musl-gcc"
+            echo "CXX=musl-g++"
           } >> "$GITHUB_ENV"
 
       # A night aims for a million inputs per parser. A hand run can ask
@@ -122,6 +124,8 @@ jobs:
         env:
           RUSTFLAGS: -Ctarget-feature=-crt-static
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC: musl-gcc
+          CXX: musl-g++
         run: >
           cargo fuzz run ${{ matrix.target }}
           fuzz/corpus/${{ matrix.target }} fuzz/seeds --

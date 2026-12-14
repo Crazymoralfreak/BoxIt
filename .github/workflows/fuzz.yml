@@ -54,6 +54,20 @@ jobs:
           rustup target add x86_64-unknown-linux-musl --toolchain nightly
           rustup default nightly
 
+      # zstd and UnRAR are C and C++. cargo-fuzz cross-builds them for musl,
+      # and the build script asks for a compiler named after that triple.
+      # musl-tools ships the compiler under a shorter name, so it is also
+      # linked where the build script looks. The musl package is the dynamic
+      # loader: the sanitizer refuses a static libc, so the fuzzer is linked
+      # against musl and has to be able to start it.
+      - name: Install the musl C toolchain
+        run: |
+          sudo grep -lR --include='*.list' --include='*.sources' packages.microsoft.com /etc/apt | sudo xargs -r rm -f || true
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl musl-dev musl-tools
+          sudo ln -sfn "$(command -v musl-gcc)" /usr/local/bin/x86_64-linux-musl-gcc
+          sudo ln -sfn "$(command -v musl-g++)" /usr/local/bin/x86_64-linux-musl-g++
+
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -76,17 +90,18 @@ jobs:
             gunzip --stdout "$image" > "fuzz/seeds/$(basename "${image%.gz}")"
           done
 
-      # cargo fuzz instruments the code in Rust alone. UnRAR is C++: built
-      # by clang with the same sanitizers, it is watched like the rest.
-      - name: Build UnRAR with the sanitizers of the fuzzer
+      # cargo fuzz instruments the Rust readers. UnRAR is C++ and has to be
+      # the same musl objects as the rest of the binary: the host clang
+      # targets glibc, and those objects do not link. gcc's own sanitizer
+      # runtime is not the one rustc links, so UnRAR is built for musl
+      # without a second sanitizer. Crashes that cross into Rust are still
+      # caught.
+      - name: Build UnRAR for musl
         if: matrix.target == 'rar'
         run: |
-          flags="-fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer -g"
           {
-            echo "CC=clang"
-            echo "CXX=clang++"
-            echo "CFLAGS=$flags"
-            echo "CXXFLAGS=$flags"
+            echo "CC=x86_64-linux-musl-gcc"
+            echo "CXX=x86_64-linux-musl-g++"
           } >> "$GITHUB_ENV"
 
       # A night aims for a million inputs per parser. A hand run can ask
@@ -94,6 +109,7 @@ jobs:
       - name: Fuzz
         env:
           RUSTFLAGS: -Ctarget-feature=-crt-static
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: >
           cargo fuzz run ${{ matrix.target }}
           fuzz/corpus/${{ matrix.target }} fuzz/seeds --

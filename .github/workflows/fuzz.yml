@@ -48,39 +48,7 @@ jobs:
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install nightly --profile minimal
-          # cargo-fuzz builds for musl. The address sanitizer refuses a
-          # statically linked libc, so the standard library of that target
-          # has to be present and linked dynamically.
-          rustup target add x86_64-unknown-linux-musl --toolchain nightly
           rustup default nightly
-
-      # zstd and UnRAR are C and C++. cargo-fuzz cross-builds them for musl,
-      # and the build script asks for a compiler named after that triple.
-      # musl-tools ships the compiler under a shorter name, so it is also
-      # linked where the build script looks. The musl package is the dynamic
-      # loader: the sanitizer refuses a static libc, so the fuzzer is linked
-      # against musl and has to be able to start it.
-      - name: Install the musl C toolchain
-        run: |
-          sudo grep -lR --include='*.list' --include='*.sources' packages.microsoft.com /etc/apt | sudo xargs -r rm -f || true
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends musl musl-dev musl-tools g++
-          gcc_wrap=$(command -v musl-gcc)
-          sudo ln -sfn "$gcc_wrap" /usr/local/bin/x86_64-linux-musl-gcc
-          # musl-tools ships musl-gcc and not musl-g++. UnRAR is C++, so the
-          # same specs file is reused with g++.
-          specs=$(grep -oE '/[^ "]*musl-gcc\.specs' "$gcc_wrap" | head -n 1)
-          if [ -z "$specs" ]; then
-            specs=$(find /usr -name 'musl-gcc.specs' -print -quit 2>/dev/null || true)
-          fi
-          if [ -z "$specs" ]; then
-            echo "musl-gcc did not name its specs file"
-            exit 1
-          fi
-          # cc looks up "musl-g++" for this target, not only the triple name.
-          printf '%s\n' '#!/bin/sh' "exec g++ \"\$@\" -specs \"$specs\"" | sudo tee /usr/local/bin/musl-g++ >/dev/null
-          sudo chmod +x /usr/local/bin/musl-g++
-          sudo ln -sfn /usr/local/bin/musl-g++ /usr/local/bin/x86_64-linux-musl-g++
 
       - uses: taiki-e/install-action@v2
         with:
@@ -104,30 +72,29 @@ jobs:
             gunzip --stdout "$image" > "fuzz/seeds/$(basename "${image%.gz}")"
           done
 
-      # cargo fuzz instruments the Rust readers. UnRAR is C++ and has to be
-      # the same musl objects as the rest of the binary: the host clang
-      # targets glibc, and those objects do not link. gcc's own sanitizer
-      # runtime is not the one rustc links, so UnRAR is built for musl
-      # without a second sanitizer. Crashes that cross into Rust are still
-      # caught.
-      - name: Build UnRAR for musl
+      # cargo fuzz instruments the code in Rust alone. UnRAR is C++: built
+      # by clang with the same sanitizers, it is watched like the rest.
+      - name: Build UnRAR with the sanitizers of the fuzzer
         if: matrix.target == 'rar'
         run: |
+          flags="-fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer -g"
           {
-            echo "CC=musl-gcc"
-            echo "CXX=musl-g++"
+            echo "CC=clang"
+            echo "CXX=clang++"
+            echo "CFLAGS=$flags"
+            echo "CXXFLAGS=$flags"
           } >> "$GITHUB_ENV"
 
       # A night aims for a million inputs per parser. A hand run can ask
       # for less. The clock stops a target that cannot reach the count.
+      #
+      # The installed cargo-fuzz is itself a musl binary, and it fuzzes its
+      # own target triple. That cross-build has no C++ standard library, so
+      # UnRAR cannot compile. The runners are glibc, and the sanitizer works
+      # there when libc is linked dynamically, which is the default.
       - name: Fuzz
-        env:
-          RUSTFLAGS: -Ctarget-feature=-crt-static
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
-          CC: musl-gcc
-          CXX: musl-g++
         run: >
-          cargo fuzz run ${{ matrix.target }}
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }}
           fuzz/corpus/${{ matrix.target }} fuzz/seeds --
           -max_total_time=${{ github.event_name == 'workflow_dispatch' && inputs.seconds || '21600' }}
           -runs=${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1000000' }}

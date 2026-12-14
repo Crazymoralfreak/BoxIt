@@ -198,34 +198,56 @@ impl Core {
         };
         lock(&self.operations).insert(label.clone(), Some(request));
         let core = Arc::clone(self);
-        // WebView2 must not be created inside the single-instance callback.
-        thread::spawn(move || {
-            let built =
-                WebviewWindowBuilder::new(&core.app, &label, WebviewUrl::App("index.html".into()))
-                    .title(title)
-                    .inner_size(size.0, size.1)
-                    .min_inner_size(400.0, 300.0)
-                    .center()
-                    .visible(false)
-                    .build();
-            match built {
-                Ok(window) => {
+        let window = label.clone();
+        // WebView2 needs the UI thread. The single-instance plugin callback is
+        // not that thread, and a plain worker thread has no message pump either.
+        let opened = self.app.run_on_main_thread(move || {
+            core.open_operation(window, title, size);
+        });
+        if let Err(error) = opened {
+            tracing::error!("could not schedule the operation window: {error}");
+            lock(&self.operations).remove(&label);
+            self.main_requested.store(true, Ordering::Release);
+            self.show_window();
+        }
+    }
+
+    fn open_operation(self: &Arc<Self>, label: String, title: String, size: (f64, f64)) {
+        let built =
+            WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::App("index.html".into()))
+                .title(title)
+                .inner_size(size.0, size.1)
+                .min_inner_size(400.0, 300.0)
+                .center()
+                .visible(false)
+                .build();
+        match built {
+            Ok(_) => {
+                let core = Arc::clone(self);
+                let label = label.clone();
+                // Explorer must see a window even when the web UI is still
+                // booting or fails to call window_show.
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(400));
+                    if core.app.get_webview_window(&label).is_some() {
+                        core.focus(&label);
+                    }
                     thread::sleep(SHOW_FALLBACK);
                     if lock(&core.operations)
                         .get(&label)
                         .is_some_and(Option::is_some)
                     {
-                        let _ = window.show();
+                        core.focus(&label);
                     }
-                }
-                Err(error) => {
-                    tracing::error!("could not open the operation window: {error}");
-                    lock(&core.operations).remove(&label);
-                    core.main_requested.store(true, Ordering::Release);
-                    core.show_window();
-                }
+                });
             }
-        });
+            Err(error) => {
+                tracing::error!("could not open the operation window: {error}");
+                lock(&self.operations).remove(&label);
+                self.main_requested.store(true, Ordering::Release);
+                self.show_window();
+            }
+        }
     }
 
     pub fn start_operation(&self, label: &str) -> Result<Started> {

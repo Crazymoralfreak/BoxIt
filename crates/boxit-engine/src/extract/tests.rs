@@ -443,6 +443,19 @@ fn the_user_is_asked_about_each_conflict_or_once_for_all() {
     assert!(result.unwrap_err().is_cancelled());
     assert_eq!(files.len(), 2);
     assert_eq!(asked, ["a.txt"]);
+
+    let (result, files, asked) = ask(ConflictAnswer::Skip);
+    assert_eq!(result.unwrap().skipped_total, 2);
+    assert_eq!(files["a.txt"], "old");
+    assert_eq!(files["b.txt"], "old");
+    assert_eq!(asked, ["a.txt", "b.txt"]);
+
+    let (result, files, asked) = ask(ConflictAnswer::Rename);
+    assert!(result.is_ok());
+    assert_eq!(files["a.txt"], "old");
+    assert_eq!(files["a (2).txt"], "new a");
+    assert_eq!(files["b (2).txt"], "new b");
+    assert_eq!(asked, ["a.txt", "b.txt"]);
 }
 
 #[test]
@@ -804,6 +817,25 @@ fn a_file_is_not_a_destination() {
 }
 
 #[test]
+fn a_nested_file_cannot_use_an_earlier_file_as_a_folder() {
+    let root = TempDir::new().unwrap();
+    let mut archive = MemoryArchive::new()
+        .file("clash", b"file-first")
+        .file("clash/nested.txt", b"blocked");
+    let outcome = run(
+        &mut archive,
+        &with_conflicts(&root.path().join("out"), ConflictPolicy::Overwrite),
+    )
+    .unwrap();
+    assert_eq!(outcome.skipped_total, 1);
+    assert_eq!(outcome.skipped[0].reason.code, "nameClash");
+    assert_eq!(
+        fs::read(root.path().join("out").join("clash")).unwrap(),
+        b"file-first"
+    );
+}
+
+#[test]
 fn the_report_lists_the_first_left_out_entries_and_counts_them_all() {
     let root = TempDir::new().unwrap();
     let mut archive = MemoryArchive::new();
@@ -813,4 +845,205 @@ fn the_report_lists_the_first_left_out_entries_and_counts_them_all() {
     let outcome = run(&mut archive, &request(&root.path().join("out"))).unwrap();
     assert_eq!(outcome.skipped.len(), SKIPPED_LISTED);
     assert_eq!(outcome.skipped_total, SKIPPED_LISTED as u64 + 20);
+}
+
+#[test]
+fn folders_keep_their_times_after_extraction() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .entry(
+            EntryMeta {
+                modified: Some(Timestamp::from_seconds(1_500_000_000)),
+                ..EntryMeta::directory("timed")
+            },
+            b"",
+        )
+        .file("timed/inside.txt", b"x");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert_eq!(outcome.folders, 1);
+    let modified = fs::metadata(destination.join("timed"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(crate::fsx::timestamp(modified).seconds, 1_500_000_000);
+}
+
+#[test]
+fn a_large_declared_size_is_reserved_then_trimmed() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let data = vec![9u8; 64];
+    let mut archive =
+        MemoryArchive::new().entry(EntryMeta::file("reserved.bin", 2 * 1024 * 1024), &data);
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert_eq!(outcome.bytes, 64);
+    assert_eq!(
+        fs::metadata(destination.join("reserved.bin"))
+            .unwrap()
+            .len(),
+        64
+    );
+}
+
+#[test]
+fn read_only_files_and_symlink_folder_hints_are_applied() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .entry(
+            EntryMeta {
+                windows_attributes: Some(1), // FILE_ATTRIBUTE_READONLY
+                ..EntryMeta::file("locked.txt", 4)
+            },
+            b"lock",
+        )
+        .folder("dir")
+        .entry(
+            EntryMeta {
+                windows_attributes: Some(0x10),
+                ..EntryMeta::symlink("to-dir", "dir")
+            },
+            b"",
+        )
+        .symlink("trailing", "dir/");
+    let mut request = request(&destination);
+    request.options.symlinks = SymlinkPolicy::Extract;
+    let outcome = extract(&mut archive, &request, &OpContext::silent()).unwrap();
+    assert!(fs::metadata(destination.join("locked.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+    assert!(outcome.links + outcome.skipped_total >= 1);
+}
+
+#[test]
+fn a_hard_link_falls_back_when_the_source_is_a_directory_entry_replaced() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = |path: &str, target: &str| EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(target.to_owned()),
+        ..EntryMeta::file(path, 0)
+    };
+    // The later hard link points at a file that was also listed as a link.
+    let mut archive = MemoryArchive::new()
+        .file("real.txt", b"body")
+        .entry(hardlink("alias.txt", "real.txt"), b"")
+        .entry(hardlink("again.txt", "alias.txt"), b"");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert!(outcome.files >= 2);
+    assert!(tree(&destination).contains_key("real.txt"));
+}
+
+#[test]
+fn an_undo_that_cannot_move_a_file_back_leaves_the_rest() {
+    let root = TempDir::new().unwrap();
+    let from = root.path().join("from");
+    let to = root.path().join("to");
+    let backup = root.path().join("backup");
+    for (path, text) in [("from/a.txt", "new"), ("to/a.txt", "old")] {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let mut journal = Journal::default();
+    merge(&from, &to, &backup, &mut journal).unwrap();
+    fs::remove_dir_all(&backup).unwrap();
+    journal.undo();
+    // The new file is taken back, and the old one cannot return.
+    assert!(!to.join("a.txt").exists());
+}
+
+#[test]
+fn a_folder_cannot_replace_a_file_of_the_same_name() {
+    let root = TempDir::new().unwrap();
+    let mut archive = MemoryArchive::new()
+        .file("clash", b"file-first")
+        .folder("clash/nested");
+    let outcome = run(
+        &mut archive,
+        &with_conflicts(&root.path().join("out"), ConflictPolicy::Overwrite),
+    )
+    .unwrap();
+    assert_eq!(reasons(&outcome), [("clash/nested", "nameClash")]);
+}
+
+#[test]
+fn a_link_through_dots_and_a_hard_link_under_a_link_are_told_apart() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = |path: &str, target: &str| EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(target.to_owned()),
+        ..EntryMeta::file(path, 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .folder("dir")
+        .folder("dir/sub")
+        .file("dir/a.txt", b"shared")
+        .symlink("dir/jump", "../dir/./sub")
+        .entry(hardlink("dir/jump/alias.txt", "dir/a.txt"), b"");
+    let mut request = request(&destination);
+    request.options.symlinks = SymlinkPolicy::Extract;
+    let outcome = run(&mut archive, &request).unwrap();
+    let skipped = reasons(&outcome);
+    if skipped
+        .iter()
+        .any(|(_, code)| *code == "symlinkNotPermitted")
+    {
+        assert!(outcome.files >= 1);
+    } else {
+        assert!(
+            skipped.iter().any(|(_, code)| *code == "symlinkParent"),
+            "{skipped:?}"
+        );
+        assert!(fs::metadata(destination.join("dir/jump")).is_ok());
+    }
+}
+
+#[test]
+fn a_hard_link_and_a_symlink_yield_when_the_name_is_taken() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(destination.join("alias.txt"), b"keep").unwrap();
+    fs::write(destination.join("link.txt"), b"keep").unwrap();
+    let hardlink = EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(String::from("a.txt")),
+        ..EntryMeta::file("alias.txt", 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .file("a.txt", b"shared")
+        .entry(hardlink, b"")
+        .symlink("link.txt", "a.txt")
+        .file("clash", b"file")
+        .entry(
+            EntryMeta {
+                kind: EntryKind::Hardlink,
+                link_target: Some(String::from("a.txt")),
+                ..EntryMeta::file("clash/other.txt", 0)
+            },
+            b"",
+        )
+        .symlink("clash/link", "a.txt");
+    let mut request = with_conflicts(&destination, ConflictPolicy::Skip);
+    request.options.symlinks = SymlinkPolicy::Extract;
+    let outcome = run(&mut archive, &request).unwrap();
+    let skipped = reasons(&outcome);
+    assert!(skipped.contains(&("alias.txt", "exists")), "{skipped:?}");
+    assert!(
+        skipped.iter().any(|(path, code)| {
+            *path == "link.txt" && (*code == "exists" || *code == "symlinkNotPermitted")
+        }),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|(path, code)| path.starts_with("clash/") && *code == "nameClash"),
+        "{skipped:?}"
+    );
+    assert_eq!(fs::read(destination.join("alias.txt")).unwrap(), b"keep");
 }

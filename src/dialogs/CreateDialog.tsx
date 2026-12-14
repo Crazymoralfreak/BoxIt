@@ -57,12 +57,12 @@ export default function CreateDialog({
   const [sources, setSources] = useState(given);
   const [singleFile, setSingleFile] = useState<string | null>(null);
   const [formatId, setFormatId] = useState<ArchiveFormat>(
-    writable.some((info) => info.id === choices.format) ? choices.format : (writable[0]?.id ?? "zip"),
+    writable.some((info) => info.id === choices.format) ? choices.format : "zip",
   );
   const [destination, setDestination] = useState("");
   /** The destination was typed or picked: it is not replaced by a proposal any more. */
   const [own, setOwn] = useState(false);
-  const [level, setLevel] = useState<Level>(choices.level);
+  const [level, setLevel] = useState<Level>(LEVELS.includes(choices.level) ? choices.level : "normal");
   const [method, setMethod] = useState<Method | null>(null);
   const [dictionary, setDictionary] = useState<number | null>(null);
   const [solid, setSolid] = useState(true);
@@ -95,16 +95,18 @@ export default function CreateDialog({
   }, []);
 
   const info = writable.find((candidate) => candidate.id === formatId);
-  const used = method ?? info?.method ?? "store";
+  const selectedMethod = method && info?.methods.includes(method) ? method : null;
+  const used = selectedMethod ?? info?.method ?? "store";
   const hasDictionary = info?.dictionary.includes(used) ?? false;
   const encrypts = (info?.encrypt ?? false) && password !== "";
+  const selfExtracting = !!info?.selfExtracting && sfx;
 
   const form: CreateForm = {
     sources,
     destination,
     format: formatId,
-    level,
-    method: info && info.methods.length > 0 ? method : null,
+    level: info?.levels ? level : "normal",
+    method: selectedMethod,
     solid: info?.solid ? solid : true,
     dictionary: hasDictionary ? dictionary : null,
     comment: info?.comment && comment.trim() !== "" ? comment : null,
@@ -112,8 +114,8 @@ export default function CreateDialog({
     encryptNames: encrypts && (info?.encryptNames ?? false) && encryptNames,
     threads,
     overwrite: false,
-    volume: sfx ? null : volume,
-    selfExtracting: sfx,
+    volume: selfExtracting ? null : volume,
+    selfExtracting,
   };
 
   // The name the archive is offered, until the user gives one.
@@ -126,14 +128,14 @@ export default function CreateDialog({
       .createSuggest(sources, formatId)
       .then((path) => {
         if (alive && path !== null) {
-          setDestination(path);
+          setDestination(selfExtracting ? withExtension(path, formatId, "exe") : path);
         }
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [own, sources, formatId]);
+  }, [own, sources, formatId, selfExtracting]);
 
   // The memory the options take, once they rest.
   const { format: memoryFormat, level: memoryLevel, method: memoryMethod, dictionary: memoryDictionary } = form;
@@ -173,15 +175,12 @@ export default function CreateDialog({
   }, [memoryFormat, memoryLevel, memoryMethod, memorySolid, memoryDictionary, threads]);
 
   const changeFormat = (next: ArchiveFormat) => {
-    if (own) {
-      setDestination(withExtension(destination, formatId, next));
-    }
+    const keepSfx = selfExtracting && writable.some((candidate) => candidate.id === next && candidate.selfExtracting);
+    setDestination(withExtension(destination, selfExtracting ? "exe" : formatId, keepSfx ? "exe" : next));
+    setSfx(keepSfx);
     setFormatId(next);
     setMethod(null);
     setDictionary(null);
-    if (next !== "zip" && next !== "7z") {
-      setSfx(false);
-    }
   };
 
   // A single path can be a folder. A stream format cannot store a tree.
@@ -235,11 +234,11 @@ export default function CreateDialog({
           return;
         }
       }
-      if (saveName.trim() !== "" && password !== "") {
-        await api.passwordSave(saveName.trim(), password);
+      if (saveName.trim() !== "" && form.password !== null) {
+        await api.passwordSave(saveName.trim(), form.password);
       }
       const id = await api.createStart({ ...form, overwrite });
-      onStarted({ format: formatId, level }, id);
+      onStarted({ format: formatId, level: form.level }, id);
     } catch (error) {
       setFailure(toAppError(error));
       setBusy(false);
@@ -382,24 +381,30 @@ export default function CreateDialog({
           <ThreadSelect limit={cores} value={threads} onChange={setThreads} />
         </div>
 
-        {(formatId === "zip" || formatId === "7z") && (
+        {formatId === "boxit" && (
+          <p className="dim" role="status">{t("common.boxitExperimental", { count: threads || cores })}</p>
+        )}
+
+        {info?.selfExtracting && (
           <label className="check">
             <input
               type="checkbox"
-              checked={sfx}
+              checked={selfExtracting}
               onChange={(event) => {
                 const on = event.target.checked;
                 setSfx(on);
                 if (on) {
                   setVolume(null);
                   setDestination((current) => (current === "" ? current : current.replace(/\.[^.\\/]+$/, ".exe")));
+                } else {
+                  setDestination((current) => withExtension(current, "exe", formatId));
                 }
               }}
             />
             <span>{t("create.sfx")}</span>
           </label>
         )}
-        {!sfx && (
+        {!selfExtracting && (
           <label className="field">
             <span>{t("create.volume")}</span>
             <select

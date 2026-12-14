@@ -221,7 +221,7 @@ export default function SettingsDialog({
         <fieldset className="choices">
           <legend>{t("settings.icons")}</legend>
           <div className="fields">
-            {["zip", "7z", "rar", "tar"].map((format) => (
+            {["zip", "7z", "boxit", "rar", "tar"].map((format) => (
               <label className="field" key={format}>
                 <span>{format}</span>
                 <select

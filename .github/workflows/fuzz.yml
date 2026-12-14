@@ -41,6 +41,7 @@ jobs:
           - iso
           - wim
           - rar
+          - boxit
     steps:
       - uses: actions/checkout@v7
 

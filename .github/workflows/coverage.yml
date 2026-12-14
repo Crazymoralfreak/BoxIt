@@ -1,7 +1,7 @@
 name: Coverage
 
-# Line coverage of the core crates. The window is not in the count: it is a
-# shell over the engine. A release wants 85 percent or more.
+# Measure every workspace crate except the window. Keep the report even
+# when the core falls short of the 99% release threshold.
 on:
   workflow_dispatch:
   push:
@@ -21,6 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component llvm-tools-preview
@@ -31,4 +35,16 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Measure
-        run: cargo llvm-cov --workspace --exclude boxit --locked --fail-under-lines 85
+        run: cargo llvm-cov --workspace --exclude boxit --locked --lcov --output-path core.info
+
+      - name: Report missing lines and require 99% coverage
+        run: node scripts/check-coverage.mjs core.info
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: core-coverage
+          path: |
+            coverage.json
+            uncovered.txt
+          if-no-files-found: error

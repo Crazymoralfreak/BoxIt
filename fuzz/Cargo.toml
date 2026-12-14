@@ -105,6 +105,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "boxit"
+path = "fuzz_targets/boxit.rs"
+test = false
+doc = false
+bench = false
+
 # The fuzzer looks for crashes in code as it is shipped, with the checks of
 # a debug build on top.
 [profile.release]

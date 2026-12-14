@@ -10,6 +10,13 @@ on:
   schedule:
     - cron: "0 3 * * 1"
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Historical benchmarks only, or historical plus the full release comparison
+        type: choice
+        required: true
+        default: historical
+        options: [historical, release]
 
 permissions:
   contents: read
@@ -38,6 +45,8 @@ jobs:
       - uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Benchmarks of the codecs
+        env:
+          BOXIT_BENCH_PROFILE: ${{ inputs.profile || 'historical' }}
         run: cargo bench -p boxit-codecs --locked
 
       - name: Build the command line
@@ -60,3 +69,70 @@ jobs:
             target/criterion
             target/vs-7zip.json
           if-no-files-found: ignore
+
+  # One machine per set, never per participant. Linux provides GNU time's
+  # peak RSS even for short-lived processes and fast bulk file operations.
+  compare:
+    name: Compare (${{ matrix.set }})
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [mixed, one-large, many-small, over-4gib, small-100k, repeating, incompressible, real-source]
+    outputs:
+      mixed: ${{ steps.measure.outputs.mixed }}
+      one_large: ${{ steps.measure.outputs.one_large }}
+      many_small: ${{ steps.measure.outputs.many_small }}
+      over_4gib: ${{ steps.measure.outputs.over_4gib }}
+      small_100k: ${{ steps.measure.outputs.small_100k }}
+      repeating: ${{ steps.measure.outputs.repeating }}
+      incompressible: ${{ steps.measure.outputs.incompressible }}
+      real_source: ${{ steps.measure.outputs.real_source }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install measurement tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends 7zip p7zip-full time
+          command -v 7zz || command -v 7z || command -v 7za
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build the command line
+        run: cargo build --release -p boxit-cli --locked
+      - name: Measure and verify every round trip
+        id: measure
+        shell: pwsh
+        run: |
+          ./scripts/bench-vs-7zip.ps1 -Profile release -Cli target/release/boxit-cli `
+            -Set "${{ matrix.set }}" -Report target/comparison-set.json
+
+  comparison:
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'release'
+    needs: [bench, compare]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Validate complete measurements and summarize targets
+        env:
+          SET_MIXED: ${{ needs.compare.outputs.mixed }}
+          SET_ONE_LARGE: ${{ needs.compare.outputs.one_large }}
+          SET_MANY_SMALL: ${{ needs.compare.outputs.many_small }}
+          SET_OVER_4GIB: ${{ needs.compare.outputs.over_4gib }}
+          SET_SMALL_100K: ${{ needs.compare.outputs.small_100k }}
+          SET_REPEATING: ${{ needs.compare.outputs.repeating }}
+          SET_INCOMPRESSIBLE: ${{ needs.compare.outputs.incompressible }}
+          SET_REAL_SOURCE: ${{ needs.compare.outputs.real_source }}
+        run: node scripts/bench-aggregate.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: comparison
+          path: comparison.json
+          if-no-files-found: error

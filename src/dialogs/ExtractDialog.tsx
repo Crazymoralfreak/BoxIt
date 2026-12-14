@@ -120,6 +120,11 @@ export default function ExtractDialog({
         <p>
           <span className="dim">{baseName(archive.info.path)}</span> · {scope}
         </p>
+        {archive.info.format === "boxit" && (
+          <p className="dim" role="status">
+            {t("common.boxitExperimental", { count: archive.info.parallel ? threads || cores : 1 })}
+          </p>
+        )}
 
         <fieldset className="choices">
           <legend>{t("extract.where")}</legend>
@@ -179,7 +184,9 @@ export default function ExtractDialog({
         {archive.info.parallel ? (
           <>
             <ThreadSelect limit={cores} value={threads} onChange={setThreads} />
-            {archive.info.format === "7z" && <p className="dim">{t("extract.blocks")}</p>}
+            {(archive.info.format === "7z" || archive.info.format === "boxit") && (
+              <p className="dim">{t("extract.blocks")}</p>
+            )}
           </>
         ) : <p className="dim">{t("extract.sequential")}</p>}
         {failure && <p className="notice error">{translator.error(failure)}</p>}

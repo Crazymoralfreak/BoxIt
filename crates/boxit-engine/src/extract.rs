@@ -37,6 +37,7 @@ use serde::Serialize;
 
 use crate::fsx::{self, Existing};
 use crate::guarded::guarded;
+use crate::profiling::{Phase, Phases};
 
 /// Prefix of the temporary folder of an extraction.
 pub const STAGING_PREFIX: &str = ".boxit-";
@@ -316,6 +317,7 @@ struct Sink<'a> {
     guard: SizeGuard,
     links: LinkTracker,
     ctx: &'a OpContext,
+    phases: Phases,
     /// The answer given "for all" conflicts; also serializes the questions.
     answer: Mutex<Option<ConflictPolicy>>,
     /// Names taken by entries extracted under a new name.
@@ -524,13 +526,15 @@ impl Sink<'_> {
             block.resize(COPY_BLOCK, 0);
             loop {
                 self.ctx.checkpoint()?;
-                let count = match data.read(block) {
+                // The stream may decode on demand or wait for a worker.
+                let count = match self.phases.measure(Phase::Read, || data.read(block)) {
                     Ok(0) => break,
                     Ok(count) => count,
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(error) => return Err(Error::from(error)),
                 };
-                writer.write_all(&block[..count])?;
+                self.phases
+                    .measure(Phase::Write, || writer.write_all(&block[..count]))?;
                 progress.advance(count as u64);
             }
             Ok(writer.written())
@@ -551,7 +555,9 @@ impl Sink<'_> {
             return Ok(Some(reason));
         }
         let target = path.to_path(&self.content);
-        let mut file = fsx::create_file(&target, meta)?;
+        let mut file = self
+            .phases
+            .measure(Phase::CreateFiles, || fsx::create_file(&target, meta))?;
         let mut progress = FileProgress::new(self.ctx.progress.as_ref(), &meta.path, meta.size);
         // The declared size is a hint from a stranger: it is used only when
         // it is within the limits, and corrected once the data is written.
@@ -782,6 +788,7 @@ pub fn extract(
         guard,
         links: LinkTracker::new(),
         ctx,
+        phases: Phases::from_env(),
         answer: Mutex::new(None),
         renamed: Mutex::new(HashSet::new()),
         clear: Mutex::new(HashSet::new()),
@@ -797,7 +804,7 @@ pub fn extract(
         if reader.capabilities().has_index {
             // The list is at hand: what the archive declares is checked
             // before a byte is written, and the progress knows its total.
-            let entries = reader.entries(ctx)?;
+            let entries = sink.phases.measure(Phase::Index, || reader.entries(ctx))?;
             let files = || {
                 entries
                     .iter()
@@ -813,7 +820,9 @@ pub fn extract(
                 .count();
             ctx.progress.total(bytes, Some(count as u64));
         }
-        reader.extract(&request.selection, &sink, ctx)?;
+        sink.phases.measure(Phase::Unpack, || {
+            reader.extract(&request.selection, &sink, ctx)
+        })?;
         ctx.checkpoint()?;
         let seen = sink.counts.seen.load(Ordering::Relaxed);
         if !request.selection.is_all() && seen == 0 {
@@ -824,7 +833,9 @@ pub fn extract(
         Ok(())
     })?;
     ctx.checkpoint()?;
-    commit(&mut staging, &destination)?;
+    sink.phases
+        .measure(Phase::Commit, || commit(&mut staging, &destination))?;
+    sink.phases.report("unpack");
     Ok(sink.outcome())
 }
 

@@ -28,6 +28,12 @@ export default function Compact({ label, formats, choices, cores }: {
   const [review, setReview] = useState(0);
   const presented = useRef(false);
 
+  const present = () => {
+    if (presented.current) return;
+    presented.current = true;
+    void api.windowShow();
+  };
+
   useEffect(() => {
     let alive = true;
     let stop: (() => void) | undefined;
@@ -41,12 +47,26 @@ export default function Compact({ label, formats, choices, cores }: {
         return;
       }
       stop = unlisten;
-      const started = await api.shellStart();
-      if (!alive) return;
-      setSources(started.sources);
-      setIds(started.jobs);
+      try {
+        const started = await api.shellStart();
+        if (!alive) return;
+        setSources(started.sources);
+        setIds(started.jobs);
+        // Explorer must never stay invisible: show as soon as the request is taken.
+        if (started.sources.length > 0 || started.jobs.length > 0) {
+          present();
+        }
+      } catch (reason: unknown) {
+        if (alive) {
+          setFailure(toAppError(reason));
+          present();
+        }
+      }
     }).catch((reason: unknown) => {
-      if (alive) setFailure(toAppError(reason));
+      if (alive) {
+        setFailure(toAppError(reason));
+        present();
+      }
     });
     return () => {
       alive = false;
@@ -56,30 +76,21 @@ export default function Compact({ label, formats, choices, cores }: {
 
   const pending = jobs.find((job) => !isFinished(job.state));
   const complete = ids.length > 0 && !pending && jobs.length === ids.length;
-  const summary = complete ? jobs.filter(needsReview)[review] : undefined;
+  const leftovers = complete ? jobs.filter(needsReview) : [];
+  const summary = leftovers[review];
   const question = pending?.question;
   const dialog = sources.length > 0;
   const waiting = ids.length > 0 && !complete;
 
   useEffect(() => {
-    if (failure || dialog || question || summary) {
-      presented.current = true;
-      void api.windowShow();
-    } else if (complete) {
+    if (failure || dialog || question || summary || waiting) {
+      present();
+      return;
+    }
+    if (complete && review >= leftovers.length) {
       close();
     }
-  }, [failure, dialog, question?.id, summary?.id, complete]);
-
-  useEffect(() => {
-    if (!waiting || presented.current) return;
-    const delay = window.setTimeout(() => {
-      if (!presented.current) {
-        presented.current = true;
-        void api.windowShow();
-      }
-    }, 250);
-    return () => window.clearTimeout(delay);
-  }, [waiting]);
+  }, [failure, dialog, question?.id, summary?.id, waiting, complete, review, leftovers.length]);
 
   return (
     <main className="compact">
@@ -97,6 +108,7 @@ export default function Compact({ label, formats, choices, cores }: {
           onStarted={(_, id) => {
             setSources([]);
             setIds([id]);
+            present();
           }}
           onClose={close}
         />
@@ -107,6 +119,11 @@ export default function Compact({ label, formats, choices, cores }: {
         <ProgressDialog job={pending} onClose={minimize} />
       ) : summary ? (
         <ProgressDialog job={summary} onClose={() => setReview((index) => index + 1)} />
+      ) : waiting ? (
+        <Dialog title={t("jobs.title")} onClose={minimize}
+          footer={<button type="button" onClick={minimize}>{t("jobs.background")}</button>}>
+          <p className="dim">{t("jobs.preparing")}</p>
+        </Dialog>
       ) : null}
     </main>
   );

@@ -387,6 +387,27 @@ mod tests {
     }
 
     #[test]
+    fn default_sessions_and_encoding_are_exposed() {
+        let sessions = Sessions::default();
+        match sessions.get(1) {
+            Err(error) => assert_eq!(error.code, "archiveClosed"),
+            Ok(_) => panic!("expected a closed archive"),
+        }
+        let root = TempDir::new().unwrap();
+        let path = packed(
+            root.path(),
+            "plain.zip",
+            CreateOptions::new(ArchiveFormat::Zip),
+            &[("a.txt", "a")],
+        );
+        let session = open(&sessions, &path);
+        assert_eq!(session.encoding(), NameEncoding::Auto);
+        assert_eq!(session.path(), fsx::long(&path).unwrap().as_path());
+        session.remember(Password::from("later"));
+        assert_eq!(session.password(), Some(Password::from("later")));
+    }
+
+    #[test]
     fn a_password_that_worked_is_kept_for_the_archive() {
         let root = TempDir::new().unwrap();
         let locked = CreateOptions {

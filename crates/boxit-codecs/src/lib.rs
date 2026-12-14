@@ -27,6 +27,7 @@ use crate::wim::WimReader;
 use crate::zip_archive::{ZipCreator, ZipReader};
 
 pub mod ar;
+mod boxit;
 mod bytes;
 pub mod cab;
 pub mod chunked;
@@ -140,6 +141,7 @@ pub fn reader(
     options: OpenOptions,
 ) -> Result<Box<dyn ArchiveReader>> {
     Ok(match format {
+        ArchiveFormat::BoxIt => Box::new(boxit::Reader::new(source)),
         ArchiveFormat::Zip => Box::new(ZipReader::new(source, options)),
         ArchiveFormat::SevenZ => Box::new(SevenZReader::new(source, options)),
         ArchiveFormat::Ar => Box::new(ar::reader(source, options)),
@@ -254,6 +256,7 @@ pub fn salvage(path: &Path, options: OpenOptions, ctx: &OpContext) -> Result<Sal
 /// a format that has no choice.
 pub fn methods(format: ArchiveFormat) -> &'static [Method] {
     match format {
+        ArchiveFormat::BoxIt => &[Method::Hybrid],
         ArchiveFormat::Zip => zip_archive::METHODS,
         ArchiveFormat::SevenZ => sevenz::METHODS,
         _ => &[],
@@ -285,6 +288,7 @@ pub fn create<'a>(
         return Err(Error::new("encryptionUnsupported").with("format", format.id()));
     }
     Ok(match format {
+        ArchiveFormat::BoxIt => Box::new(boxit::Writer::new(output, options, budget)?),
         ArchiveFormat::Zip => Box::new(ZipCreator::new(output, options)?),
         ArchiveFormat::SevenZ => Box::new(SevenZCreator::new(output, options)?),
         _ => {

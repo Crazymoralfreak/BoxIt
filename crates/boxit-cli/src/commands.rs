@@ -12,6 +12,7 @@ use boxit_engine::archive::{Archive, TestOptions};
 use boxit_engine::budget;
 use boxit_engine::create::{self, CreateRequest, Layout};
 use boxit_engine::extract::Outcome;
+use boxit_engine::formats;
 use boxit_engine::passwords;
 use boxit_engine::repair::{self, RepairRequest};
 use boxit_engine::text::{error_text, text};
@@ -19,8 +20,8 @@ use boxit_engine::update::{self, UpdateRequest};
 use serde::Serialize;
 
 use crate::args::{
-    CommonArgs, CreateArgs, ExtractArgs, ListArgs, MethodArg, PasswordArgs, RepairArgs, TestArgs,
-    UpdateArgs,
+    CommonArgs, CreateArgs, ExtractArgs, LevelArg, ListArgs, MethodArg, PasswordArgs, RepairArgs,
+    TestArgs, UpdateArgs,
 };
 use crate::screen::Screen;
 use crate::{interrupt, show, Host, EXIT_FAILED, EXIT_OK, EXIT_PARTIAL};
@@ -238,6 +239,9 @@ pub(crate) fn update(arguments: &UpdateArgs, host: &Host) -> Result<i32> {
     };
     let entries = {
         let mut archive = Archive::open(&source, read.clone())?;
+        if !formats::can_update(archive.format()) {
+            return Err(Error::new("cannotModify").with("format", archive.format().id()));
+        }
         archive.entries(&ctx)?
     };
     let place = |name: &str| {
@@ -403,8 +407,11 @@ pub(crate) fn create(arguments: &CreateArgs, host: &Host) -> Result<i32> {
         .format
         .or_else(|| ArchiveFormat::from_name(&name).filter(|format| format.can_write()))
         .ok_or_else(|| Error::new("formatNotTold").with("name", &name))?;
+    if arguments.ask_password && !boxit_codecs::can_encrypt(format) {
+        return Err(Error::new("encryptionUnsupported").with("format", format.id()));
+    }
     let options = CreateOptions {
-        level: arguments.level.level(),
+        level: LevelArg::for_format(arguments.level, format)?,
         method: arguments.method.map(MethodArg::method),
         solid: !arguments.no_solid,
         dictionary: arguments.dictionary,
@@ -413,6 +420,7 @@ pub(crate) fn create(arguments: &CreateArgs, host: &Host) -> Result<i32> {
         encrypt_names: arguments.encrypt_names,
         ..CreateOptions::new(format)
     };
+    formats::validate_creation(&options)?;
     let destination = if arguments.sfx {
         destination.with_extension("exe")
     } else {

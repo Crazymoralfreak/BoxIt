@@ -700,17 +700,19 @@ export function Browser({
           {info.encrypted && ` · ${t("browser.encrypted")}`}
           {info.volumes > 1 && ` · ${t("browser.volumes", { count: format.count(info.volumes) })}`}
         </span>
-        <label className="status-encoding">
-          <span className="dim">{t("browser.encoding")}</span>
-          <select value={archive.encoding} onChange={(event) => onEncoding(event.target.value)}>
-            <option value="auto">{t("browser.encodingAuto")}</option>
-            {encodings.map((label) => (
-              <option key={label} value={label}>
-                {label.toUpperCase()}
-              </option>
-            ))}
-          </select>
-        </label>
+        {info.format !== "boxit" && (
+          <label className="status-encoding">
+            <span className="dim">{t("browser.encoding")}</span>
+            <select value={archive.encoding} onChange={(event) => onEncoding(event.target.value)}>
+              <option value="auto">{t("browser.encodingAuto")}</option>
+              {encodings.map((label) => (
+                <option key={label} value={label}>
+                  {label.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
       </footer>
     </section>
   );

@@ -3,7 +3,8 @@
     "ok": "OK",
     "cancel": "Cancelar",
     "close": "Fechar",
-    "browse": "Procurar…"
+    "browse": "Procurar…",
+    "boxitExperimental": ".boxit é um formato experimental que escolhe automaticamente o método de compressão. Somente as versões do BoxIt compatíveis com esse formato podem abrir o arquivo. Limite de threads: {count}."
   },
   "toolbar": {
     "open": "Abrir",
@@ -378,6 +379,7 @@
     "unsupportedFormat": "Esta compilação do BoxIt não lê o formato {format}",
     "unsupportedArchive": "O arquivo foi feito de um modo que o BoxIt não consegue ler",
     "unsupportedMethod": "O método de compressão não é suportado: {method}",
+    "unsupportedOption": "O formato {format} não suporta a opção {option}",
     "notEnoughMemory": "Não há memória suficiente para extrair este arquivo",
     "cannotCreate": "Arquivos do formato {format} só podem ser lidos",
     "cannotModify": "Um arquivo do formato {format} não pode ser alterado",

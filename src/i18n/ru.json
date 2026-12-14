@@ -3,7 +3,8 @@
     "ok": "ОК",
     "cancel": "Отмена",
     "close": "Закрыть",
-    "browse": "Обзор…"
+    "browse": "Обзор…",
+    "boxitExperimental": ".boxit — экспериментальный формат с автоматическим выбором сжатия. Архив откроется только в версиях BoxIt с поддержкой этого формата. Лимит потоков: {count}."
   },
   "toolbar": {
     "open": "Открыть",
@@ -378,6 +379,7 @@
     "unsupportedFormat": "Эта сборка BoxIt не читает формат {format}",
     "unsupportedArchive": "Архив устроен так, как BoxIt читать не умеет",
     "unsupportedMethod": "Метод сжатия не поддерживается: {method}",
+    "unsupportedOption": "Формат {format} не поддерживает параметр {option}",
     "notEnoughMemory": "Для распаковки этого архива недостаточно памяти",
     "cannotCreate": "Архивы формата {format} можно только читать",
     "cannotModify": "Архив формата {format} нельзя изменить",

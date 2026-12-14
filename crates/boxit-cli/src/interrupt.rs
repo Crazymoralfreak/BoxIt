@@ -35,3 +35,20 @@ pub(crate) fn watch(control: &Control) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_press_cancels_the_running_control() {
+        let control = Control::new();
+        watch(&control);
+        assert!(!control.is_cancelled());
+        pressed();
+        assert!(control.is_cancelled());
+        // A second press on an already cancelled control would exit the
+        // process; leave RUNNING empty so later tests stay safe.
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}

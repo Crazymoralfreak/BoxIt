@@ -3,7 +3,8 @@
     "ok": "OK",
     "cancel": "キャンセル",
     "close": "閉じる",
-    "browse": "参照…"
+    "browse": "参照…",
+    "boxitExperimental": ".boxit は圧縮方式を自動で選択する実験的な形式です。このアーカイブを開けるのは、この形式に対応したバージョンの BoxIt のみです。最大スレッド数：{count}。"
   },
   "toolbar": {
     "open": "開く",
@@ -378,6 +379,7 @@
     "unsupportedFormat": "このビルドの BoxIt は {format} 形式を読めません",
     "unsupportedArchive": "このアーカイブの作り方は BoxIt では読めません",
     "unsupportedMethod": "この圧縮方式には対応していません: {method}",
+    "unsupportedOption": "{format} 形式はオプション {option} に対応していません",
     "notEnoughMemory": "このアーカイブを展開するメモリが足りません",
     "cannotCreate": "{format} 形式のアーカイブは読むことしかできません",
     "cannotModify": "{format} 形式のアーカイブは変更できません",

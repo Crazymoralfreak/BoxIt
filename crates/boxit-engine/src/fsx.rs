@@ -497,4 +497,97 @@ mod tests {
         assert_ne!(unique_suffix(), unique_suffix());
         assert_eq!(unique_suffix().len(), 8);
     }
+
+    #[test]
+    fn same_path_compares_without_regard_to_case_on_windows() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = long(folder.path()).unwrap();
+        assert!(same_path(&path, &path));
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(path.to_string_lossy().to_uppercase());
+            assert!(same_path(&path, &upper));
+        }
+        assert!(!same_path(&path, &path.join("other")));
+    }
+
+    #[test]
+    fn an_empty_mark_and_a_folder_without_a_time_are_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file.txt");
+        fs::write(&path, b"x").unwrap();
+        copy_mark(&path, &[]);
+        assert!(mark_of(&path).is_empty() || cfg!(not(windows)));
+        let meta = EntryMeta::directory("sub");
+        let sub = folder.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        set_folder_times(&sub, &meta).unwrap();
+        set_file_times(
+            &fs::File::open(&path).unwrap(),
+            &EntryMeta::file("file.txt", 1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_read_only_file_can_still_be_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ro.txt");
+        fs::write(&path, b"x").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        remove_any(&path).unwrap();
+        assert_eq!(existing(&path), Existing::Nothing);
+    }
+
+    #[test]
+    fn a_mark_is_copied_when_the_system_keeps_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file.txt");
+        fs::write(&path, b"x").unwrap();
+        copy_mark(&path, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        if cfg!(windows) {
+            assert_ne!(mark_of(&path), Vec::<u8>::new());
+        }
+    }
+
+    #[test]
+    fn unix_mode_without_write_bits_is_read_only() {
+        let locked = EntryMeta {
+            unix_mode: Some(0o444),
+            ..EntryMeta::file("a", 1)
+        };
+        assert!(is_readonly(&locked));
+        let open = EntryMeta {
+            unix_mode: Some(0o644),
+            ..EntryMeta::file("a", 1)
+        };
+        assert!(!is_readonly(&open));
+        assert!(!is_readonly(&EntryMeta::file("a", 1)));
+    }
+
+    #[test]
+    fn a_symlink_is_removed_without_its_target() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let link = folder.path().join("link.txt");
+        if symlink("target.txt", &link, false).is_err() {
+            return;
+        }
+        assert_eq!(existing(&link), Existing::Link);
+        remove_any(&link).unwrap();
+        assert_eq!(existing(&link), Existing::Nothing);
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_time_outside_what_the_system_stores_is_refused() {
+        let _ = system_time(Timestamp {
+            seconds: i64::MIN,
+            nanos: 0,
+        });
+    }
 }

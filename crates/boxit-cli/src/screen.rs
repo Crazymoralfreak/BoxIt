@@ -345,4 +345,60 @@ mod tests {
         drop(watch);
         assert_eq!(*lock(&screen.drawn), 0);
     }
+
+    #[test]
+    fn a_live_watch_draws_and_wipes_the_line() {
+        let host = Host {
+            language: String::from("en"),
+            prompts: false,
+        };
+        let screen = Screen::new(&host, true);
+        let watch = screen.watch();
+        screen.total(Some(100), None);
+        screen.advance(40);
+        screen.entry("docs/readme.txt");
+        thread::sleep(TICK + Duration::from_millis(30));
+        drop(watch);
+        assert_eq!(*lock(&screen.drawn), 0);
+    }
+
+    #[test]
+    fn wipe_clears_a_drawn_line() {
+        let mut drawn = 12usize;
+        wipe(&mut drawn);
+        assert_eq!(drawn, 0);
+        wipe(&mut drawn);
+        assert_eq!(drawn, 0);
+    }
+
+    #[test]
+    fn draw_pads_a_shorter_line() {
+        let screen = screen(false);
+        *lock(&screen.drawn) = 40;
+        screen.total(Some(10), None);
+        screen.advance(5);
+        screen.draw();
+        assert!(*lock(&screen.drawn) > 0);
+        wipe(&mut lock(&screen.drawn));
+    }
+
+    #[test]
+    fn a_quiet_screen_does_not_keep_the_entry_name() {
+        let screen = screen(false);
+        screen.entry("docs/readme.txt");
+        assert!(lock(&screen.entry).is_empty());
+        screen.total(None, Some(1));
+        assert_eq!(screen.total.load(Ordering::Relaxed), UNKNOWN);
+    }
+
+    #[test]
+    fn a_second_password_question_is_the_retry() {
+        let screen = screen(false);
+        let request = PasswordRequest {
+            archive: String::from("a.zip"),
+            entry: Some(String::from("secret.txt")),
+            retry: true,
+        };
+        assert_eq!(screen.password(&request), None);
+    }
 }

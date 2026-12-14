@@ -3,13 +3,16 @@
 //! The corpus is generated, not downloaded: the same bytes on every machine
 //! and in every run, with no network and nothing to store in the repository.
 //! Speed of compression depends on what is compressed, so the corpus has
-//! three sets that stress different parts of an archiver:
+//! three historical sets that stress different parts of an archiver:
 //!
 //! | Set          | Files          | What it measures                              |
 //! |--------------|----------------|-----------------------------------------------|
 //! | `mixed`      | a few hundred  | codecs on text, binary, sparse and noise      |
 //! | `one-large`  | one            | raw speed of a codec, scaling with threads    |
 //! | `many-small` | tens of thousands | cost per file: headers, file system, queue |
+//!
+//! Only the release comparison adds `over-4gib`, `small-100k`, `repeating`
+//! and `incompressible`. Its held-out source tree is not generated here.
 //!
 //! The kinds of content imitate what people put into archives. *Text* is made
 //! of words drawn with a skewed frequency, like prose, logs and source code.
@@ -65,6 +68,8 @@ pub enum Kind {
     Sparse,
     /// Random bytes: cannot be compressed.
     Noise,
+    /// Identical records, including across block boundaries.
+    Repeating,
 }
 
 impl Kind {
@@ -74,6 +79,7 @@ impl Kind {
             Self::Binary => "bin",
             Self::Sparse => "img",
             Self::Noise => "dat",
+            Self::Repeating => "rec",
         }
     }
 }
@@ -224,6 +230,11 @@ impl Content {
             Kind::Binary => self.fill_binary(),
             Kind::Sparse => self.fill_sparse(),
             Kind::Noise => self.fill_noise(),
+            Kind::Repeating => {
+                while self.block.len() < BLOCK {
+                    self.block.extend_from_slice(b"0123456789abcdef");
+                }
+            }
         }
     }
 }
@@ -254,6 +265,10 @@ pub enum Set {
     OneLarge,
     /// Tens of thousands of small files in a tree of folders.
     ManySmall,
+    Over4GiB,
+    Small100k,
+    Repeating,
+    Incompressible,
 }
 
 /// How much data a set holds. The shape of the set stays the same; only the
@@ -270,7 +285,16 @@ pub enum Scale {
 }
 
 impl Set {
-    pub const ALL: [Set; 3] = [Set::Mixed, Set::OneLarge, Set::ManySmall];
+    pub const HISTORICAL: [Set; 3] = [Self::Mixed, Self::OneLarge, Self::ManySmall];
+    pub const ALL: [Set; 7] = [
+        Self::Mixed,
+        Self::OneLarge,
+        Self::ManySmall,
+        Self::Over4GiB,
+        Self::Small100k,
+        Self::Repeating,
+        Self::Incompressible,
+    ];
 
     /// The name of the set in reports and on the command line.
     pub fn name(self) -> &'static str {
@@ -278,6 +302,10 @@ impl Set {
             Self::Mixed => "mixed",
             Self::OneLarge => "one-large",
             Self::ManySmall => "many-small",
+            Self::Over4GiB => "over-4gib",
+            Self::Small100k => "small-100k",
+            Self::Repeating => "repeating",
+            Self::Incompressible => "incompressible",
         }
     }
 
@@ -290,16 +318,45 @@ impl Set {
         match self {
             Self::Mixed => mixed(scale),
             Self::OneLarge => one_large(scale),
-            Self::ManySmall => many_small(scale),
+            Self::ManySmall | Self::Small100k => {
+                let count = match scale {
+                    Scale::Small => 1_000,
+                    Scale::Full if self == Self::Small100k => 100_000,
+                    Scale::Full => 20_000,
+                };
+                many_small(self.name(), count)
+            }
+            Self::Over4GiB => self.single(scale, Kind::Sparse, (1 << 32) + 1),
+            Self::Repeating => self.single(scale, Kind::Repeating, 128 * MIB),
+            Self::Incompressible => self.single(scale, Kind::Noise, 128 * MIB),
         }
+    }
+
+    fn single(self, scale: Scale, kind: Kind, full_size: u64) -> Vec<FileSpec> {
+        vec![FileSpec {
+            path: format!("{}/data.{}", self.name(), kind.extension()),
+            kind,
+            size: match scale {
+                Scale::Small => 4 * MIB,
+                Scale::Full => full_size,
+            },
+            seed: 0x4000_0000,
+        }]
     }
 
     /// Writes the set as a tree of files under `folder` and returns the
     /// number of bytes written.
     pub fn write_tree(self, scale: Scale, folder: &Path) -> io::Result<u64> {
+        self.write_counted(scale, folder).map(|(_, bytes)| bytes)
+    }
+
+    /// Avoid constructing the list of 100,000 paths again just to count it.
+    pub fn write_counted(self, scale: Scale, folder: &Path) -> io::Result<(u64, u64)> {
         let mut total = 0;
         let mut buffer = vec![0u8; BLOCK];
-        for spec in self.files(scale) {
+        let files = self.files(scale);
+        let count = files.len() as u64;
+        for spec in files {
             let path = folder.join(spec.path.replace('/', std::path::MAIN_SEPARATOR_STR));
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -315,7 +372,7 @@ impl Set {
             }
             total += spec.size;
         }
-        Ok(total)
+        Ok((count, total))
     }
 }
 
@@ -384,11 +441,7 @@ fn one_large(scale: Scale) -> Vec<FileSpec> {
     }]
 }
 
-fn many_small(scale: Scale) -> Vec<FileSpec> {
-    let count: u64 = match scale {
-        Scale::Small => 1_000,
-        Scale::Full => 20_000,
-    };
+fn many_small(name: &str, count: u64) -> Vec<FileSpec> {
     let mut random = Random::new(0x0003_0003);
     (0..count)
         .map(|number| {
@@ -401,7 +454,7 @@ fn many_small(scale: Scale) -> Vec<FileSpec> {
             };
             FileSpec {
                 path: format!(
-                    "many-small/d{:02}/s{:02}/f{number:05}.{}",
+                    "{name}/d{:02}/s{:02}/f{number:05}.{}",
                     number % 40,
                     (number / 40) % 25,
                     kind.extension()
@@ -542,8 +595,8 @@ mod tests {
     fn sets_have_the_promised_shape() {
         let mixed = Set::Mixed.files(Scale::Full);
         assert_eq!(mixed.len(), 240);
-        let total = total_size(&mixed);
-        assert!((60 * MIB..=64 * MIB).contains(&total), "{total}");
+        // Pinned by the release validator to reject partial/smoke corpora.
+        assert_eq!(total_size(&mixed), 67_108_747);
         let kinds: BTreeSet<&str> = mixed.iter().map(|file| file.kind.extension()).collect();
         assert_eq!(kinds.len(), 4);
 
@@ -553,8 +606,17 @@ mod tests {
 
         let small = Set::ManySmall.files(Scale::Full);
         assert_eq!(small.len(), 20_000);
+        assert_eq!(total_size(&small), 68_902_373);
         assert!(small.iter().all(|file| file.size < 16 * KIB));
         assert!(small.iter().any(|file| file.size == 0));
+
+        assert_eq!(Set::Over4GiB.files(Scale::Full)[0].size, (1 << 32) + 1);
+        let stress = Set::Small100k.files(Scale::Full);
+        assert_eq!(stress.len(), 100_000);
+        assert_eq!(total_size(&stress), 344_972_843);
+        let repeated = sample(Kind::Repeating, 2 * BLOCK as u64, 0);
+        assert_eq!(&repeated[..BLOCK], &repeated[BLOCK..]);
+        assert_eq!(Set::Incompressible.files(Scale::Full)[0].kind, Kind::Noise);
     }
 
     #[test]

@@ -225,6 +225,16 @@ mod tests {
     }
 
     #[test]
+    fn current_platform_matches_the_build_target() {
+        #[cfg(windows)]
+        assert_eq!(Platform::current(), Platform::Windows);
+        #[cfg(not(windows))]
+        assert_eq!(Platform::current(), Platform::Unix);
+        assert_eq!(sanitize("a/b").unwrap().to_string(), "a/b");
+        assert_eq!(parts_of("a/b").collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
     fn climbing_and_absolute_names_are_refused() {
         for platform in [Platform::Windows, Platform::Unix] {
             assert_eq!(code("../x", platform), "pathTraversal");

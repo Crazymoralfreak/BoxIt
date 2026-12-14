@@ -528,6 +528,7 @@ impl ArchiveReader for CabReader {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use boxit_core::ArchiveReader;
     use flate2::{Compress, Compression, FlushCompress, Status};
 
     use super::*;
@@ -886,5 +887,44 @@ pub(crate) mod tests {
         let mut window = cabinet(&[group(LZX_16)], [0; 3]);
         window[HEADER + 7] = 30;
         assert_eq!(code(window), "damaged");
+    }
+
+    #[test]
+    fn edge_dates_names_and_empty_blocks_are_refused() {
+        assert_eq!(dos_time(0, 0), None);
+        assert!(dos_time(DATE, TIME).is_some());
+        let mut long = vec![b'a'; MAX_NAME as usize];
+        long.push(0);
+        let error = text(&mut io::Cursor::new(long)).unwrap_err();
+        assert_eq!(error.code, "damaged");
+        let error = text(&mut io::Cursor::new(b"no-zero")).unwrap_err();
+        assert_eq!(error.code, "truncated");
+
+        let mut bytes = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        // A continued block (uncompressed size 0) is unsupported.
+        let data_at = le32(&bytes, HEADER).unwrap() as usize;
+        bytes[data_at + 6..data_at + 8].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(read(bytes.clone()).unwrap_err().code, "unsupportedArchive");
+        // A stored block whose sizes disagree.
+        let mut mismatch = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        let data_at = le32(&mismatch, HEADER).unwrap() as usize;
+        mismatch[data_at + 4..data_at + 6].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(read(mismatch).unwrap_err().code, "damagedEntry");
+        // Capabilities of a cabinet reader.
+        let reader = CabReader::new(Source::memory("a.cab", vec![]), OpenOptions::default());
+        let caps = reader.capabilities();
+        assert!(caps.solid && caps.has_index && !caps.parallel && !caps.random_access);
     }
 }

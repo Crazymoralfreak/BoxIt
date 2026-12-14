@@ -71,12 +71,14 @@ impl Disc<'_> {
 }
 
 /// A name as a file system has it: bytes of some code page, or text.
+#[derive(Debug)]
 pub(crate) enum Name {
     Bytes(Vec<u8>),
     Text(String),
 }
 
 /// A file, a folder or a link of a disc, before its path is put together.
+#[derive(Debug)]
 pub(crate) struct Node {
     /// The folder it is in, by its place in the list; none for the root.
     pub parent: Option<usize>,
@@ -1252,5 +1254,53 @@ pub(crate) mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn times_and_rock_ridge_fields_cover_their_edges() {
+        assert_eq!(short_time(&[0; 6]), None);
+        assert_eq!(short_time(&[100, 0, 1, 0, 0, 0, 0]), None);
+        assert!(short_time(&[123, 1, 2, 3, 4, 70, 0]).is_some());
+        assert_eq!(long_time(&[0; 16]), None);
+        let mut stamp = *b"0000000000000000\0";
+        assert_eq!(long_time(&stamp), None);
+        stamp[..16].copy_from_slice(b"2020010212131459");
+        stamp[16] = 0;
+        assert!(long_time(&stamp).is_some());
+        assert_eq!(moment((2020, 13, 1), (0, 0, 0), 0), None);
+
+        let mut ridge = Ridge::default();
+        ridge.name(&[0x06, b'x']); // folder/parent flags: ignored
+        ridge.name(&[0, b'a', b'b']);
+        assert_eq!(ridge.name, b"ab");
+        ridge.link(&[0, 0x02, 1, b'x']); // relative "."
+        ridge.link(&[0, 0x04, 2, b'.', b'.']);
+        ridge.link(&[0, 0x08, 0]);
+        ridge.link(&[0, 0, 3, b'o', b'n', b'e']);
+        ridge.link(&[1, 0, 3, b't', b'w', b'o']); // continues
+        assert!(ridge.target.as_ref().is_some_and(|t| t.starts_with(b"/")));
+        // Truncated SL length stops the walk.
+        ridge.link(&[0, 0, 9, b'x']);
+        // Times: short stamps and a truncated table.
+        ridge.times(&[0b0000_0111, 123, 1, 2, 3, 4, 5, 0]);
+        assert!(ridge.created.is_some());
+        ridge.times(&[0x80]); // long flag, no stamps
+        ridge.times(&[]);
+    }
+
+    #[test]
+    fn a_descriptor_with_no_block_size_counts_in_sectors() {
+        assert!(short_time(&[80, 2, 3, 25, 0, 0, 0]).is_none());
+        let mut sector = vec![0u8; 256];
+        let mut root = vec![0u8; RECORD];
+        root[32] = 1;
+        sector[ROOT_RECORD..ROOT_RECORD + RECORD].copy_from_slice(&root);
+        let volume = Volume::parse(&sector, false).unwrap();
+        assert_eq!(volume.block, SECTOR);
+        assert!(!volume.joliet);
+        sector[128..130].copy_from_slice(&512u16.to_le_bytes());
+        let volume = Volume::parse(&sector, true).unwrap();
+        assert_eq!((volume.block, volume.joliet), (512, true));
+        assert!(Volume::parse(&[0; 8], false).is_none());
     }
 }

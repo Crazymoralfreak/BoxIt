@@ -11,6 +11,7 @@ import { FilesPane } from "./browser/FilesPane";
 import { Icon, type IconName } from "./components/Icon";
 import { baseName } from "./format";
 import { I18nProvider, useT } from "./i18n";
+import Compact from "./jobs/Compact";
 import { isFinished, needsReview, progressOf, withJob } from "./jobs/state";
 import { Welcome } from "./pages/Welcome";
 import type {
@@ -32,15 +33,15 @@ import type {
 const PreviewPane = lazy(() => import("./preview/PreviewPane"));
 const JobsPanel = lazy(() => import("./jobs/JobsPanel"));
 const ProgressDialog = lazy(() => import("./jobs/ProgressDialog"));
-const Compact = lazy(() => import("./jobs/Compact"));
-const windowLabel = getCurrentWebview().label;
-const compact = windowLabel.startsWith("operation-");
 const QuestionDialog = lazy(() => import("./jobs/QuestionDialog"));
 const ExtractDialog = lazy(() => import("./dialogs/ExtractDialog"));
 const CreateDialog = lazy(() => import("./dialogs/CreateDialog"));
 const RepairDialog = lazy(() => import("./dialogs/RepairDialog"));
 const SettingsDialog = lazy(() => import("./dialogs/SettingsDialog"));
 const PasswordDialog = lazy(() => import("./dialogs/PasswordDialog"));
+
+const windowLabel = getCurrentWebview().label;
+const compact = windowLabel.startsWith("operation-");
 
 /** How long a message about a failure stays, in milliseconds. */
 const TOAST_TIME = 8000;
@@ -161,6 +162,7 @@ function Shell({
   const { t } = translator;
   const { info, settings } = boot;
   const [archive, setArchive] = useState<Opened | null>(null);
+  const archiveFormat = boot.formats.find((format) => format.id === archive?.info.format);
   const [opening, setOpening] = useState<OpeningState | null>(null);
   const [locked, setLocked] = useState<Locked | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
@@ -220,6 +222,8 @@ function Shell({
     }
     open.current = next;
     picked.current = null;
+    editing.current = null;
+    setFilesSelected([]);
     setFocused(null);
     setArchive(next);
   };
@@ -326,8 +330,15 @@ function Shell({
 
   const togglePreview = () => onSettings({ ...settings, preview: !settings.preview });
 
+  const canModify = () => {
+    if (!archive) return false;
+    if (archiveFormat?.canUpdate) return true;
+    fail({ code: "cannotModify", params: { format: archive.info.format } });
+    return false;
+  };
+
   const editFocused = () => {
-    if (!archive || !focused || focused.kind === "directory" || !picked.current) {
+    if (!archive || !focused || focused.kind === "directory" || !picked.current || !canModify()) {
       return;
     }
     const destination = `${boot.info.dataDir}\\edit`;
@@ -346,6 +357,7 @@ function Shell({
       return;
     }
     if (filesSelected.length > 0) {
+      if (!canModify()) return;
       void api
         .updateStart(archive.id, [], filesSelected, null, null)
         .then(() => {
@@ -417,13 +429,13 @@ function Shell({
         return;
       }
       void api.fileStamp(edit.path).then(async (stamp) => {
-        if (stamp.modified === edit.modified && stamp.size === edit.size) {
+        if (editing.current !== edit || (stamp.modified === edit.modified && stamp.size === edit.size)) {
           return;
         }
         edit.modified = stamp.modified;
         edit.size = stamp.size;
         const yes = await api.confirm(t("files.changed", { name: edit.name }), t("files.putBack"));
-        if (!yes) {
+        if (!yes || editing.current !== edit) {
           return;
         }
         await api.updateStart(archive.id, [], [], edit.row, edit.path);
@@ -653,8 +665,8 @@ function Shell({
         <ToolButton
           icon="repair"
           label={t("toolbar.repair")}
-          disabled={!archive}
-          onClick={() => archive && setDialog({ kind: "repair" })}
+          disabled={!archiveFormat?.canRepair}
+          onClick={() => archiveFormat?.canRepair && setDialog({ kind: "repair" })}
         />
         <span className="spacer" />
         <ToolButton
@@ -820,7 +832,7 @@ function Shell({
             onClose={() => setDialog(null)}
           />
         )}
-        {dialog?.kind === "repair" && archive && (
+        {dialog?.kind === "repair" && archive && archiveFormat?.canRepair && (
           <RepairDialog
             id={archive.id}
             onStarted={() => {
@@ -901,7 +913,9 @@ export default function App() {
 
   const ready = boot !== null || failure !== null;
   useEffect(() => {
-    if (ready && (!compact || failure)) {
+    // Compact Explorer windows must appear as soon as boot data is ready,
+    // not only after ProgressDialog mounts on a later tick.
+    if (ready) {
       showWindowAfterPaint();
     }
   }, [ready, failure]);
@@ -939,9 +953,7 @@ export default function App() {
   return (
     <I18nProvider language={language}>
       {compact ? (
-        <Suspense fallback={null}>
-          <Compact label={windowLabel} formats={boot.formats} choices={boot.settings.create} cores={boot.info.cores} />
-        </Suspense>
+        <Compact label={windowLabel} formats={boot.formats} choices={boot.settings.create} cores={boot.info.cores} />
       ) : (
         <Shell boot={boot} problem={problem} onSettings={changeSettings} onRecent={refreshSettings} />
       )}

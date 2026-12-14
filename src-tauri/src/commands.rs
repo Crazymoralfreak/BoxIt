@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, LogicalSize, State, WebviewWindow};
 
 use boxit_core::{
     ArchiveFormat, Error, ExtractOptions, NoInteraction, OpContext, Password, Progress, Result,
@@ -25,7 +25,7 @@ use boxit_engine::tasks::{self, CreateForm, ExtractTask};
 use boxit_engine::update::UpdateRequest;
 use boxit_engine::{archive, budget, Settings};
 
-use crate::app::{AppInfo, Core};
+use crate::app::{AppInfo, Core, COMPACT_SIZE, MAIN_WINDOW};
 use crate::secrets;
 use crate::update::{self, UpdateStatus};
 
@@ -44,8 +44,28 @@ pub fn app_info(core: CoreState<'_>) -> AppInfo {
 
 /// The interface has painted its first frame: the window may appear.
 #[tauri::command(async)]
-pub fn window_show(core: CoreState<'_>) {
-    core.show_window();
+pub fn window_show(core: CoreState<'_>, window: WebviewWindow) {
+    if window.label() == MAIN_WINDOW {
+        core.show_window();
+    } else {
+        core.focus(window.label());
+    }
+}
+
+/// Only the webview the request was created for may consume it.
+#[tauri::command(async)]
+pub fn shell_start(
+    core: CoreState<'_>,
+    window: WebviewWindow,
+) -> Result<crate::shell_run::Started> {
+    core.start_operation(window.label())
+}
+
+#[tauri::command(async)]
+pub fn show_operation(core: CoreState<'_>, id: u64) {
+    if let Some(owner) = core.engine.jobs.get(id).and_then(|job| job.owner) {
+        core.focus(&owner);
+    }
 }
 
 /// Files and folders BoxIt was started with; handed out once.
@@ -269,6 +289,7 @@ pub fn extract_start(
     rows: Vec<NodeId>,
     destination: String,
     options: ExtractOptions,
+    threads: Option<usize>,
 ) -> Result<u64> {
     let session = core.engine.sessions.get(id)?;
     let destination = destination.trim();
@@ -281,6 +302,7 @@ pub fn extract_start(
         rows,
         destination: PathBuf::from(destination),
         options,
+        threads: threads.unwrap_or_default().min(budget::available_threads()),
     };
     core.admit(|| tasks::extract(&core.engine.jobs, task))
 }
@@ -494,14 +516,24 @@ pub fn batch_extract(
 
 /// Queues the creation of an archive.
 #[tauri::command(async)]
-pub fn create_start(core: CoreState<'_>, form: CreateForm) -> Result<u64> {
+pub fn create_start(
+    core: CoreState<'_>,
+    window: WebviewWindow,
+    mut form: CreateForm,
+) -> Result<u64> {
     if form.sources.is_empty() {
         return Err(Error::new("nothingToAdd"));
     }
     if form.destination.trim().is_empty() {
         return Err(Error::new("badOutput").with("path", &form.destination));
     }
-    core.admit(|| tasks::create(&core.engine.jobs, form.request()))
+    form.threads = form.threads.min(budget::available_threads());
+    let owner = (window.label() != MAIN_WINDOW).then(|| window.label().to_owned());
+    let id = core.admit(|| tasks::create_for(&core.engine.jobs, form.request(), owner))?;
+    if window.label() != MAIN_WINDOW {
+        let _ = window.set_size(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1));
+    }
+    Ok(id)
 }
 
 /// The memory an operation takes, and the memory it may take.
@@ -638,8 +670,17 @@ pub fn job_pause(core: CoreState<'_>, id: u64, paused: bool) {
 /// Answers the question a job stopped at. `false` when the job does not
 /// wait for this answer any more.
 #[tauri::command(async)]
-pub fn job_answer(core: CoreState<'_>, id: u64, question: u64, reply: Reply) -> bool {
-    core.engine.jobs.answer(id, question, reply)
+pub fn job_answer(
+    core: CoreState<'_>,
+    window: WebviewWindow,
+    id: u64,
+    question: u64,
+    reply: Reply,
+) -> bool {
+    let jobs = &core.engine.jobs;
+    jobs.get(id)
+        .is_some_and(|job| job.owner.as_deref().unwrap_or(MAIN_WINDOW) == window.label())
+        && jobs.answer(id, question, reply)
 }
 
 /// Forgets the jobs that have finished.

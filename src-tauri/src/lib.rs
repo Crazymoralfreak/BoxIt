@@ -53,22 +53,22 @@ fn run_console(arguments: Vec<OsString>) -> i32 {
     code
 }
 
-fn run_window(started: Instant) -> i32 {
-    let engine = match Engine::open(Paths::detect()) {
-        Ok(engine) => Arc::new(engine),
-        Err(error) => {
-            eprintln!("error: {error}");
-            return EXIT_FAILED;
-        }
-    };
-    let _log = logging::init(&engine.paths.logs(), false);
+fn run_window(started: Instant, request: Option<shell_run::Request>) -> i32 {
+    let paths = Paths::detect();
+    let _log = logging::init(&paths.logs(), false);
     // What BoxIt was started with: an archive to open, files to pack.
-    let opened = app::paths_among(env::args_os(), env::current_dir().ok().as_deref());
+    let opened = if request.is_some() {
+        Vec::new()
+    } else {
+        app::paths_among(env::args_os(), env::current_dir().ok().as_deref())
+    };
+    let launches = Arc::new(app::Launches::default());
+    let incoming = Arc::clone(&launches);
     let built = tauri::Builder::default()
         // Has to be the first plugin: a second copy hands over to the running one and exits.
         .plugin(tauri_plugin_single_instance::init(
-            |handle, arguments, folder| {
-                app::second_instance(handle, &arguments, &folder);
+            move |handle, arguments, folder| {
+                incoming.receive(handle, arguments, folder);
             },
         ))
         .plugin(tauri_plugin_notification::init())
@@ -83,13 +83,20 @@ fn run_window(started: Instant) -> i32 {
                 protocol::handle(context.app_handle(), &request, responder);
             },
         )
+        .on_window_event(app::window_event)
         .setup(move |setup| {
-            app::setup(setup.handle(), engine, started, opened);
+            // Opening the engine cleans the previous session's temporary
+            // files. A forwarding instance must never touch those in use.
+            let engine = Arc::new(Engine::open(paths)?);
+            app::setup(setup.handle(), engine, started, opened, request);
+            launches.ready(setup.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::window_show,
+            commands::shell_start,
+            commands::show_operation,
             commands::opened_files,
             commands::settings_get,
             commands::settings_set,
@@ -168,7 +175,13 @@ pub fn run() -> i32 {
     // An argument that is not Unicode is a file name, never a command.
     let first = env::args_os().nth(1);
     if first.as_deref().and_then(|first| first.to_str()) == Some("--shell") {
-        return shell_run::run();
+        let args: Vec<_> = env::args_os().collect();
+        if let Some(request) = shell_run::Request::parse(&args, env::current_dir().ok().as_deref())
+        {
+            return run_window(started, Some(request));
+        }
+        let _log = logging::init(&Paths::detect().logs(), false);
+        return shell_run::registration(args.get(2).and_then(|arg| arg.to_str()).unwrap_or(""));
     }
     let command = first
         .as_deref()
@@ -177,6 +190,6 @@ pub fn run() -> i32 {
     if command {
         run_console(env::args_os().collect())
     } else {
-        run_window(started)
+        run_window(started, None)
     }
 }

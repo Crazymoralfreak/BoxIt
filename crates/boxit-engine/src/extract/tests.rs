@@ -5,6 +5,7 @@ use boxit_core::{Interaction, Limits, Timestamp};
 use tempfile::TempDir;
 
 use super::*;
+use crate::jobs::{JobKind, JobState, Jobs};
 use crate::testing::{tree, MemoryArchive, Trouble};
 
 fn request(destination: &Path) -> ExtractRequest {
@@ -663,6 +664,60 @@ fn an_archive_that_unpacks_too_much_is_stopped_and_undone() {
 
     request.options.limits = Limits::none();
     assert_eq!(run(&mut bomb(), &request).unwrap().bytes, 600_001);
+}
+
+#[test]
+fn an_unknown_size_keeps_the_total_unknown_and_skips_add_no_bytes() {
+    let root = TempDir::new().unwrap();
+    let request = with_conflicts(root.path(), ConflictPolicy::Skip);
+    fs::write(root.path().join("keep"), b"original").unwrap();
+    let mut archive = MemoryArchive::new()
+        .file("keep", b"ignored")
+        .folder("folder")
+        .entry(
+            EntryMeta {
+                path: String::from("unknown"),
+                ..EntryMeta::default()
+            },
+            b"abc",
+        );
+    archive.has_index = true;
+    archive.parallel = true;
+    let jobs = Jobs::new();
+    let id = jobs.spawn(JobKind::Extract, "a.zip", None, move |ticket| {
+        let ctx = ticket.context(boxit_core::Budget::with_threads(2));
+        let outcome = extract(&mut archive, &request, &ctx)?;
+        Ok(serde_json::json!(outcome.skipped_total))
+    });
+    let info = jobs.wait(id).unwrap();
+    assert_eq!(info.state, JobState::Done);
+    assert_eq!(info.result, Some(serde_json::json!(1)));
+    assert_eq!((info.bytes_done, info.bytes_total), (3, None));
+    assert_eq!((info.entries_done, info.entries_total), (3, Some(3)));
+    assert_eq!((info.active_files, info.finalizing), (0, false));
+    assert_eq!(fs::read(root.path().join("keep")).unwrap(), b"original");
+}
+
+#[test]
+fn skipped_entries_are_done_even_if_a_later_entry_fails() {
+    let root = TempDir::new().unwrap();
+    let request = request(&root.path().join("out"));
+    let mut archive = MemoryArchive::new()
+        .file("../outside", b"ignored")
+        .file("file", b"abc")
+        .file("broken", b"xyz")
+        .trouble_at(2, Trouble::Fail);
+    let jobs = Jobs::new();
+    let id = jobs.spawn(JobKind::Extract, "a.tar", None, move |ticket| {
+        let ctx = ticket.context(boxit_core::Budget::with_threads(1));
+        extract(&mut archive, &request, &ctx)?;
+        Ok(serde_json::Value::Null)
+    });
+    let info = jobs.wait(id).unwrap();
+    assert_eq!(info.state, JobState::Failed);
+    assert_eq!((info.entries_done, info.entries_total), (2, None));
+    assert_eq!((info.bytes_done, info.active_files), (3, 0));
+    assert!(!info.finalizing);
 }
 
 #[test]

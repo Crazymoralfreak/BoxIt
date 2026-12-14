@@ -7,7 +7,7 @@
 //! announces every change through the listener: that is what the window
 //! draws its list of operations and the progress on the taskbar from.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -37,9 +37,6 @@ const ETA_AFTER: Duration = Duration::from_secs(2);
 
 /// How much the speed of the last tick weighs in the speed that is shown.
 const SPEED_WEIGHT: f64 = 0.1;
-
-/// The counter of a total that is not known.
-const UNKNOWN: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -160,6 +157,8 @@ impl Reply {
 #[serde(rename_all = "camelCase")]
 pub struct JobInfo {
     pub id: u64,
+    /// The window that requested this operation, when there is one.
+    pub owner: Option<String>,
     pub kind: JobKind,
     /// The archive the job reads or writes.
     pub archive: String,
@@ -171,8 +170,15 @@ pub struct JobInfo {
     pub bytes_total: Option<u64>,
     pub entries_done: u64,
     pub entries_total: Option<u64>,
-    /// What is being worked on right now.
+    /// The oldest active file, or the path reported by a legacy operation.
     pub current: String,
+    pub file_bytes_done: u64,
+    pub file_bytes_total: Option<u64>,
+    pub active_files: u64,
+    /// Time spent working, excluding pauses and questions.
+    pub elapsed_seconds: u64,
+    /// Closing the archive or placing the staged content.
+    pub finalizing: bool,
     /// Bytes of content a second, lately.
     pub speed: Option<u64>,
     /// Seconds left, once enough work is done to tell.
@@ -237,6 +243,27 @@ impl Shared {
     }
 }
 
+struct ActiveFile {
+    path: String,
+    size: Option<u64>,
+    bytes: Arc<AtomicU64>,
+}
+
+/// Locked at entry boundaries and on a tick, never for a block of data.
+#[derive(Default)]
+struct Counters {
+    bytes_total: Option<u64>,
+    entries_total: Option<u64>,
+    entries_done: u64,
+    next_file: u64,
+    active: BTreeMap<u64, ActiveFile>,
+    // Older callers report starts only. They are not completions until
+    // the operation succeeds.
+    legacy_path: String,
+    legacy_started: u64,
+    finalizing: bool,
+}
+
 /// What a running job reports its progress through and asks its questions
 /// with: the progress and the interaction of its operation.
 pub struct Ticket {
@@ -244,10 +271,7 @@ pub struct Ticket {
     shared: Arc<Shared>,
     control: Control,
     bytes: AtomicU64,
-    entries: AtomicU64,
-    total_bytes: AtomicU64,
-    total_entries: AtomicU64,
-    current: Mutex<String>,
+    counters: Mutex<Counters>,
     /// One question at a time, however many threads have one.
     asking: Mutex<()>,
 }
@@ -269,6 +293,25 @@ impl Ticket {
             interaction: Arc::clone(self) as Arc<dyn Interaction>,
             budget,
         }
+    }
+
+    fn snapshot(&self, info: &mut JobInfo) {
+        let counters = lock(&self.counters);
+        info.entries_done = counters.entries_done;
+        info.bytes_total = counters.bytes_total;
+        info.entries_total = counters.entries_total;
+        info.finalizing = counters.finalizing;
+        info.active_files = counters.active.len() as u64;
+        if let Some((_, file)) = counters.active.first_key_value() {
+            info.current.clone_from(&file.path);
+            info.file_bytes_done = file.bytes.load(Ordering::Acquire);
+            info.file_bytes_total = file.size;
+        } else {
+            info.current.clone_from(&counters.legacy_path);
+            info.file_bytes_done = 0;
+            info.file_bytes_total = None;
+        }
+        info.bytes_done = self.bytes.load(Ordering::Relaxed);
     }
 
     /// Shows a question and waits for its answer. `None` when the job is
@@ -304,21 +347,65 @@ impl Ticket {
 
 impl Progress for Ticket {
     fn total(&self, bytes: Option<u64>, entries: Option<u64>) {
-        self.total_bytes
-            .store(bytes.unwrap_or(UNKNOWN), Ordering::Relaxed);
-        self.total_entries
-            .store(entries.unwrap_or(UNKNOWN), Ordering::Relaxed);
+        let mut counters = lock(&self.counters);
+        // A repack extracts and then creates using the same ticket.
+        if counters.finalizing {
+            counters.finalizing = false;
+            counters.entries_done = 0;
+            self.bytes.store(0, Ordering::Relaxed);
+        }
+        counters.bytes_total = bytes;
+        counters.entries_total = entries;
     }
 
     fn entry(&self, path: &str) {
-        self.entries.fetch_add(1, Ordering::Relaxed);
-        let mut current = lock(&self.current);
-        current.clear();
-        current.push_str(path);
+        let mut counters = lock(&self.counters);
+        counters.legacy_started += 1;
+        path.clone_into(&mut counters.legacy_path);
     }
 
     fn advance(&self, bytes: u64) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn start_file(&self, path: &str, size: Option<u64>) -> Option<(u64, Arc<AtomicU64>)> {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let file = ActiveFile {
+            path: path.to_owned(),
+            size,
+            bytes: Arc::clone(&bytes),
+        };
+        let mut counters = lock(&self.counters);
+        let id = counters.next_file;
+        counters.next_file += 1;
+        counters.active.insert(id, file);
+        Some((id, bytes))
+    }
+
+    fn end_file(&self, id: u64, completed: bool) {
+        let mut counters = lock(&self.counters);
+        if counters.active.remove(&id).is_some() && completed {
+            counters.entries_done += 1;
+        }
+    }
+
+    fn entry_done(&self, _path: &str) {
+        lock(&self.counters).entries_done += 1;
+    }
+
+    fn finalizing(&self, entries_done: u64) {
+        let mut counters = lock(&self.counters);
+        counters.entries_done = entries_done;
+        counters.legacy_started = 0;
+        counters.legacy_path.clear();
+        counters.finalizing = true;
+        drop(counters);
+        // Even a short commit must be announced before the output is placed.
+        self.shared.update(self.id, |entry| {
+            self.snapshot(&mut entry.info);
+            entry.info.speed = None;
+            entry.info.eta_seconds = None;
+        });
     }
 }
 
@@ -426,31 +513,22 @@ impl Meter {
     }
 }
 
-fn known(total: &AtomicU64) -> Option<u64> {
-    Some(total.load(Ordering::Relaxed)).filter(|total| *total != UNKNOWN)
-}
-
 /// Brings the picture of a job up to its counters.
 fn refresh(ticket: &Ticket, meter: &mut Meter) {
-    let bytes = ticket.bytes.load(Ordering::Relaxed);
-    let entries = ticket.entries.load(Ordering::Relaxed);
     let info = {
         let mut state = lock(&ticket.shared.state);
         let Some(entry) = state.jobs.get_mut(&ticket.id) else {
             return;
         };
         let working = entry.info.state == JobState::Running && entry.info.question.is_none();
-        meter.tick(bytes, working);
         let before = entry.info.clone();
         let info = &mut entry.info;
-        info.bytes_done = bytes;
-        info.entries_done = entries;
-        info.bytes_total = known(&ticket.total_bytes);
-        info.entries_total = known(&ticket.total_entries);
-        info.current.clone_from(&lock(&ticket.current));
-        if working {
+        ticket.snapshot(info);
+        meter.tick(info.bytes_done, working);
+        info.elapsed_seconds = meter.worked.as_secs();
+        if working && !info.finalizing {
             info.speed = meter.speed();
-            info.eta_seconds = meter.eta(bytes, info.bytes_total);
+            info.eta_seconds = meter.eta(info.bytes_done, info.bytes_total);
         } else {
             info.speed = None;
             info.eta_seconds = None;
@@ -523,10 +601,26 @@ impl Jobs {
     where
         F: FnOnce(&Arc<Ticket>) -> Result<Value> + Send + 'static,
     {
+        self.spawn_for(None, kind, archive, target, work)
+    }
+
+    /// Adds a job, retaining its originating window from the first notice.
+    pub fn spawn_for<F>(
+        &self,
+        owner: Option<String>,
+        kind: JobKind,
+        archive: &str,
+        target: Option<&str>,
+        work: F,
+    ) -> u64
+    where
+        F: FnOnce(&Arc<Ticket>) -> Result<Value> + Send + 'static,
+    {
         let id = self.shared.next_job.fetch_add(1, Ordering::Relaxed);
         let control = Control::new();
         let info = JobInfo {
             id,
+            owner,
             kind,
             archive: archive.to_owned(),
             target: target.map(str::to_owned),
@@ -536,6 +630,11 @@ impl Jobs {
             entries_done: 0,
             entries_total: None,
             current: String::new(),
+            file_bytes_done: 0,
+            file_bytes_total: None,
+            active_files: 0,
+            elapsed_seconds: 0,
+            finalizing: false,
             speed: None,
             eta_seconds: None,
             question: None,
@@ -563,10 +662,7 @@ impl Jobs {
             shared: Arc::clone(&self.shared),
             control,
             bytes: AtomicU64::new(0),
-            entries: AtomicU64::new(0),
-            total_bytes: AtomicU64::new(UNKNOWN),
-            total_entries: AtomicU64::new(UNKNOWN),
-            current: Mutex::new(String::new()),
+            counters: Mutex::new(Counters::default()),
             asking: Mutex::new(()),
         });
         let spawned = thread::Builder::new()
@@ -597,6 +693,11 @@ impl Jobs {
     /// Pauses or resumes a running job at its next checkpoint.
     pub fn set_paused(&self, id: u64, paused: bool) {
         self.shared.update(id, |entry| {
+            // A pause click may arrive after the window has switched to
+            // finalization. Always allow an earlier pause to be resumed.
+            if paused && entry.info.finalizing {
+                return;
+            }
             let next = match (entry.info.state, paused) {
                 (JobState::Running, true) => JobState::Paused,
                 (JobState::Paused, false) => JobState::Running,
@@ -708,6 +809,7 @@ fn finish(shared: &Shared, id: u64, result: Result<Value>) {
         let info = &mut entry.info;
         info.speed = None;
         info.eta_seconds = None;
+        info.finalizing = false;
         info.question = None;
         match result {
             Ok(value) => {
@@ -755,6 +857,11 @@ where
         ticker.thread().unpark();
         result
     });
+    if result.is_ok() {
+        let mut counters = lock(&ticket.counters);
+        let started = counters.legacy_started;
+        counters.entries_done += started;
+    }
     // The last tick may have come before the last bytes.
     refresh(ticket, &mut meter);
     tracing::debug!(
@@ -769,6 +876,7 @@ where
 mod tests {
     use std::sync::mpsc::channel;
 
+    use boxit_core::archive::FileProgress;
     use boxit_core::Timestamp;
     use serde_json::json;
 
@@ -805,6 +913,7 @@ mod tests {
         });
         let info = jobs.wait(id).unwrap();
         assert_eq!(info.state, JobState::Done);
+        assert_eq!(info.owner, None);
         assert_eq!((info.kind, info.archive.as_str()), (JobKind::Test, "a.zip"));
         assert_eq!((info.bytes_done, info.bytes_total), (20, Some(20)));
         assert_eq!((info.entries_done, info.entries_total), (2, Some(2)));
@@ -829,6 +938,70 @@ mod tests {
         assert_eq!(jobs.list().len(), 1);
         jobs.clear_finished();
         assert_eq!(jobs.list(), []);
+    }
+
+    #[test]
+    fn overlapping_files_keep_the_oldest_visible_and_count_each_byte_once() {
+        let jobs = Jobs::new();
+        let queue = jobs.clone();
+        let id = jobs.spawn(JobKind::Extract, "a.zip", None, move |ticket| {
+            let mut info = queue.get(ticket.id()).unwrap();
+            ticket.total(None, Some(2));
+            let mut first = FileProgress::new(ticket.as_ref(), "first", Some(10));
+            let mut second = FileProgress::new(ticket.as_ref(), "second", None);
+            thread::scope(|scope| {
+                scope.spawn(|| first.advance(4));
+                second.advance(7);
+            });
+            ticket.snapshot(&mut info);
+            assert_eq!((info.active_files, info.entries_done), (2, 0));
+            assert_eq!(info.current, "first");
+            assert_eq!((info.file_bytes_done, info.file_bytes_total), (4, Some(10)));
+            assert_eq!((info.bytes_done, info.bytes_total), (11, None));
+
+            first.advance(6);
+            first.finish();
+            ticket.snapshot(&mut info);
+            assert_eq!((info.active_files, info.entries_done), (1, 1));
+            assert_eq!(info.current, "second");
+            assert_eq!((info.file_bytes_done, info.file_bytes_total), (7, None));
+            assert_eq!(info.bytes_done, 17);
+            second.finish();
+            ticket.snapshot(&mut info);
+            assert_eq!((info.active_files, info.entries_done), (0, 2));
+            assert_eq!(info.current, "");
+            assert_eq!((info.file_bytes_done, info.file_bytes_total), (0, None));
+            Ok(Value::Null)
+        });
+        let info = jobs.wait(id).unwrap();
+        assert_eq!(info.state, JobState::Done);
+        assert_eq!((info.bytes_done, info.entries_done), (17, 2));
+    }
+
+    #[test]
+    fn the_originating_window_is_known_from_the_first_notice() {
+        let jobs = Jobs::new();
+        let (sender, receiver) = channel();
+        jobs.set_listener(Arc::new(move |info| {
+            if info.state == JobState::Queued {
+                let _ = sender.send(serde_json::to_value(info).unwrap());
+            }
+        }));
+        let id = jobs.spawn_for(
+            Some(String::from("window-2")),
+            JobKind::Create,
+            "a.zip",
+            None,
+            |_| Ok(Value::Null),
+        );
+        let queued = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(queued["owner"], "window-2");
+        assert_eq!(queued["fileBytesDone"], 0);
+        assert_eq!(queued.get("fileBytesTotal"), Some(&Value::Null));
+        assert_eq!(queued["activeFiles"], 0);
+        assert_eq!(queued["elapsedSeconds"], 0);
+        assert_eq!(queued["finalizing"], false);
+        assert_eq!(jobs.wait(id).unwrap().owner.as_deref(), Some("window-2"));
     }
 
     #[test]
@@ -915,6 +1088,8 @@ mod tests {
         let steps = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&steps);
         let id = jobs.spawn(JobKind::Test, "a.zip", None, move |ticket| {
+            let mut file = FileProgress::new(ticket.as_ref(), "partial", Some(10));
+            file.advance(3);
             let _ = started.send(());
             for _ in 0..100_000 {
                 ticket.control().checkpoint()?;
@@ -943,7 +1118,11 @@ mod tests {
         // Cancelling wakes a paused job as well.
         jobs.set_paused(id, true);
         jobs.cancel(id);
-        assert_eq!(jobs.wait(id).unwrap().state, JobState::Cancelled);
+        let info = jobs.wait(id).unwrap();
+        assert_eq!(info.state, JobState::Cancelled);
+        assert_eq!((info.bytes_done, info.entries_done), (3, 0));
+        assert_eq!((info.active_files, info.file_bytes_total), (0, None));
+        assert!(!info.finalizing);
     }
 
     #[test]

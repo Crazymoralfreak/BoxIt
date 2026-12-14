@@ -316,8 +316,10 @@ impl Action {
             Self::Open => 0x71,
             Self::ExtractTo => 0x72,
             Self::ExtractHere => 0x73,
-            Self::Add => 0x74,
+            Self::AddZip => 0x74,
             Self::Email => 0x75,
+            Self::AddDialog => 0x76,
+            Self::Add7z => 0x77,
         };
         GUID::from_u128(0xA7C3E4B2_1D58_4F0A_9B6E_3C8D5F1A2E00 | tail)
     }

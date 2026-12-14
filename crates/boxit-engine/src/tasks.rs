@@ -59,9 +59,10 @@ impl Interaction for Noting {
 fn with_archive<T>(
     ticket: &Arc<Ticket>,
     session: &Session,
+    threads: usize,
     operation: impl FnOnce(&OpContext) -> Result<T>,
 ) -> Result<T> {
-    let mut ctx = ticket.context(budget::system(0));
+    let mut ctx = ticket.context(budget::system(threads));
     let noting = Arc::new(Noting {
         asked: Arc::clone(&ctx.interaction),
         given: Mutex::new(None),
@@ -88,6 +89,8 @@ pub struct ExtractTask {
     pub rows: Vec<NodeId>,
     pub destination: PathBuf,
     pub options: ExtractOptions,
+    /// Zero lets the engine choose the worker budget.
+    pub threads: usize,
 }
 
 /// Queues an extraction. The result of the job is the outcome of the
@@ -103,9 +106,10 @@ pub fn extract(jobs: &Jobs, task: ExtractTask) -> u64 {
             rows,
             destination,
             options,
+            threads,
         } = task;
         let picked = session.index.pick(base, &rows);
-        let outcome = with_archive(ticket, &session, |ctx| {
+        let outcome = with_archive(ticket, &session, threads, |ctx| {
             session.archive()?.extract_from(
                 &picked.base,
                 &destination,
@@ -131,7 +135,7 @@ pub fn test(
     let archive = fsx::display(session.path());
     jobs.spawn(JobKind::Test, &archive, None, move |ticket| {
         let picked = session.index.pick(base, &rows);
-        let tested = with_archive(ticket, &session, |ctx| {
+        let tested = with_archive(ticket, &session, 0, |ctx| {
             session.archive()?.test(&picked.selection, options, ctx)
         })?;
         Ok(json!(tested))
@@ -191,26 +195,41 @@ pub fn batch_extract(jobs: &Jobs, archives: Vec<PathBuf>, destination: PathBuf) 
     archives
         .into_iter()
         .map(|path| {
-            let shown = fsx::display(&path);
             let folder = destination.join(path.file_stem().unwrap_or_default());
-            let target = fsx::display(&folder);
-            jobs.spawn(JobKind::Extract, &shown, Some(&target), move |ticket| {
-                let ctx = ticket.context(budget::system(0));
-                let mut archive = Archive::open(&path, ReadOptions::default())?;
-                let outcome =
-                    archive.extract(&folder, Selection::All, ExtractOptions::default(), &ctx)?;
-                let mut result = json!(outcome);
-                result["destination"] = Value::String(fsx::display(&folder));
-                Ok(result)
-            })
+            extract_path(jobs, path, folder, None)
         })
         .collect()
 }
 
+/// Extracts directly from a path, without opening a browser session.
+pub fn extract_path(jobs: &Jobs, path: PathBuf, folder: PathBuf, owner: Option<String>) -> u64 {
+    let shown = fsx::display(&path);
+    let target = fsx::display(&folder);
+    jobs.spawn_for(
+        owner,
+        JobKind::Extract,
+        &shown,
+        Some(&target),
+        move |ticket| {
+            let ctx = ticket.context(budget::system(0));
+            let mut archive = Archive::open(&path, ReadOptions::default())?;
+            let outcome =
+                archive.extract(&folder, Selection::All, ExtractOptions::default(), &ctx)?;
+            let mut result = json!(outcome);
+            result["destination"] = Value::String(fsx::display(&folder));
+            Ok(result)
+        },
+    )
+}
+
 /// Queues the creation of an archive.
 pub fn create(jobs: &Jobs, request: CreateRequest) -> u64 {
+    create_for(jobs, request, None)
+}
+
+pub fn create_for(jobs: &Jobs, request: CreateRequest, owner: Option<String>) -> u64 {
     let archive = fsx::display(&request.destination);
-    jobs.spawn(JobKind::Create, &archive, None, move |ticket| {
+    jobs.spawn_for(owner, JobKind::Create, &archive, None, move |ticket| {
         let ctx = ticket.context(budget::system(request.options.threads));
         Ok(json!(create::create(&request, &ctx)?))
     })
@@ -369,7 +388,17 @@ pub fn archive_for(sources: &[PathBuf], format: ArchiveFormat) -> Option<PathBuf
     let name = name
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| String::from("archive"));
-    Some(folder.join(format!("{name}.{}", format.id())))
+    let mut destination = folder.join(format!("{name}.{}", format.id()));
+    // A selected archive can itself be a source. Never suggest replacing it.
+    while sources
+        .iter()
+        .any(|path| fsx::same_path(path, &destination))
+    {
+        destination
+            .as_mut_os_string()
+            .push(format!(".{}", format.id()));
+    }
+    Some(destination)
 }
 
 /// Rows on their way out of the window: the job that extracts them, and
@@ -395,6 +424,7 @@ pub fn drag_start(
         base,
         rows,
         destination: folder.clone(),
+        threads: 0,
         options: ExtractOptions {
             conflicts: ConflictPolicy::Overwrite,
             ..ExtractOptions::default()
@@ -493,6 +523,12 @@ mod tests {
             .open(&archive, None, NameEncoding::Auto, &OpContext::silent())
             .unwrap();
         let index = &session.index;
+        assert!(index.info().parallel);
+        let probe = Arc::clone(&session);
+        let id = jobs.spawn(JobKind::Extract, "photos.7z", None, move |ticket| {
+            with_archive(ticket, &probe, 2, |ctx| Ok(json!(ctx.budget.threads)))
+        });
+        assert_eq!(jobs.wait(id).unwrap().result, Some(json!(2)));
         let photos = index.order(ROOT, Sort::default())[0];
         let year = index.order(photos, Sort::default())[0];
         assert_eq!(index.path(year), "photos/2024");
@@ -505,6 +541,7 @@ mod tests {
                 base: photos,
                 rows: vec![year],
                 destination: destination.clone(),
+                threads: 2,
                 options: ExtractOptions::default(),
             },
         );
@@ -563,6 +600,7 @@ mod tests {
             base: ROOT,
             rows: Vec::new(),
             destination: root.path().join(destination),
+            threads: 0,
             options: ExtractOptions {
                 conflicts: ConflictPolicy::Overwrite,
                 ..ExtractOptions::default()
@@ -733,6 +771,10 @@ mod tests {
         assert_eq!(
             offered(&[file, folder], ArchiveFormat::SevenZ),
             work.join("work.7z")
+        );
+        assert_eq!(
+            offered(&[work.join("data.zip")], ArchiveFormat::Zip),
+            work.join("data.zip.zip")
         );
         assert_eq!(archive_for(&[], ArchiveFormat::Zip), None);
     }

@@ -5,6 +5,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, toAppError } from "../api";
 import type { Picked } from "../browser/Browser";
 import { Dialog } from "../components/Dialog";
+import { ThreadSelect } from "../components/ThreadSelect";
 import { baseName, parentPath, useFormat } from "../format";
 import { useT } from "../i18n";
 import {
@@ -21,18 +22,20 @@ import {
 
 export default function ExtractDialog({
   archive,
+  cores,
   picked,
   choices,
   onStarted,
   onClose,
 }: {
   archive: Opened;
+  cores: number;
   /** The rows to extract, and the folder they are shown in. */
   picked: Picked;
   /** The choices of the last time. */
   choices: ExtractChoices;
   /** The extraction is queued; the choices are the ones to remember. */
-  onStarted: (choices: ExtractChoices) => void;
+  onStarted: (choices: ExtractChoices, id: number) => void;
   onClose: () => void;
 }) {
   const translator = useT();
@@ -42,6 +45,7 @@ export default function ExtractDialog({
   const [folder, setFolder] = useState(choices.folder);
   const [conflicts, setConflicts] = useState<ConflictPolicy>(choices.conflicts);
   const [symlinks, setSymlinks] = useState<SymlinkPolicy>(choices.symlinks);
+  const [threads, setThreads] = useState(0);
   const [destination, setDestination] = useState("");
   const [failure, setFailure] = useState<AppError | null>(null);
   const [busy, setBusy] = useState(false);
@@ -80,8 +84,9 @@ export default function ExtractDialog({
     setBusy(true);
     setFailure(null);
     try {
-      await api.extractStart(archive.id, picked.folder.id, picked.rows, destination, { conflicts, symlinks });
-      onStarted({ place, folder, conflicts, symlinks });
+      const id = await api.extractStart(archive.id, picked.folder.id, picked.rows, destination,
+        { conflicts, symlinks }, archive.info.parallel ? threads : 0);
+      onStarted({ place, folder, conflicts, symlinks }, id);
     } catch (error) {
       setFailure(toAppError(error));
       setBusy(false);
@@ -98,11 +103,11 @@ export default function ExtractDialog({
   return (
     <Dialog
       title={t("extract.title")}
-      onClose={onClose}
+      onClose={busy ? undefined : onClose}
       wide
       footer={
         <>
-          <button type="button" onClick={onClose}>
+          <button type="button" onClick={onClose} disabled={busy}>
             {t("common.cancel")}
           </button>
           <button type="submit" form="extract" className="primary" disabled={busy || destination === ""}>
@@ -171,6 +176,12 @@ export default function ExtractDialog({
           </label>
         </div>
 
+        {archive.info.parallel ? (
+          <>
+            <ThreadSelect limit={cores} value={threads} onChange={setThreads} />
+            {archive.info.format === "7z" && <p className="dim">{t("extract.blocks")}</p>}
+          </>
+        ) : <p className="dim">{t("extract.sequential")}</p>}
         {failure && <p className="notice error">{translator.error(failure)}</p>}
       </form>
     </Dialog>

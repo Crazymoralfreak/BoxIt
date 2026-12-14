@@ -1,117 +1,142 @@
-//! What the menu of Explorer asks for, done without the window.
-//!
-//! `BoxIt.exe --shell extract-here archive.zip` and the other actions run
-//! here and exit. A password, which this path cannot ask for, opens the
-//! window on the archive instead.
+//! Explorer actions. Registration stays headless; archive operations share
+//! the application's queue, with a compact window per invocation.
 
-use boxit_codecs::OpenOptions;
-use boxit_core::{ArchiveFormat, CreateOptions, ExtractOptions, OpContext, Result, Selection};
-use boxit_engine::archive::Archive;
+use boxit_core::{ArchiveFormat, CreateOptions, Error, Result};
 use boxit_engine::create::{self, CreateRequest, Layout};
+use boxit_engine::jobs::JobKind;
 use boxit_engine::settings::ExtractPlace;
-use boxit_engine::tasks;
-use boxit_engine::{logging, Engine, Paths};
-use std::env;
+use boxit_engine::{budget, fsx, tasks, Engine};
+use serde::Serialize;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::shell;
 
-/// Runs one action of the menu and returns the exit code.
-pub fn run() -> i32 {
-    let paths = Paths::detect();
-    let _log = logging::init(&paths.logs(), false);
-    let mut args = env::args_os().skip(2);
-    let Some(action) = args.next() else {
-        return 2;
-    };
-    let files: Vec<PathBuf> = args.map(PathBuf::from).collect();
-    let action = action.to_string_lossy();
-    let outcome = match action.as_ref() {
+pub fn registration(action: &str) -> i32 {
+    let outcome = match action {
         "register" => shell::register(&shell::program()),
         "unregister" => shell::unregister(),
-        "extract-here" => extract(&files, ExtractPlace::Beside),
-        "extract-to" => extract(&files, ExtractPlace::Named),
-        "add" => add(&files),
-        "email" => email(&files),
         _ => return 2,
     };
     match outcome {
         Ok(()) => 0,
         Err(error) => {
-            tracing::warn!(action = action.as_ref(), "the menu action failed: {error}");
-            if error.code == "passwordRequired" || error.code == "wrongPassword" {
-                if let Some(file) = files.first() {
-                    let _ = std::process::Command::new(shell::program())
-                        .arg(file)
-                        .spawn();
-                }
-            }
+            tracing::warn!(action, "the menu action failed: {error}");
             1
         }
     }
 }
 
-fn context() -> OpContext {
-    OpContext::silent()
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Dialog,
+    Pack(ArchiveFormat),
+    Extract(ExtractPlace),
+    Email,
 }
 
-fn extract(files: &[PathBuf], place: ExtractPlace) -> Result<()> {
-    let archive = files
-        .first()
-        .ok_or_else(|| boxit_core::Error::new("nothingMatched"))?;
-    let destination = tasks::destination_for(archive, place, "");
-    let mut opened = Archive::open(archive, OpenOptions::default())?;
-    opened.extract(
-        &destination,
-        Selection::All,
-        ExtractOptions::default(),
-        &context(),
-    )?;
-    Ok(())
+pub struct Request {
+    action: Action,
+    files: Vec<PathBuf>,
 }
 
-fn add(files: &[PathBuf]) -> Result<()> {
-    let destination = tasks::archive_for(files, ArchiveFormat::Zip)
-        .ok_or_else(|| boxit_core::Error::new("nothingToAdd"))?;
-    create::create(
-        &CreateRequest {
-            sources: files.to_vec(),
-            destination,
-            options: CreateOptions::new(ArchiveFormat::Zip),
-            overwrite: false,
-            layout: Layout::Whole,
-        },
-        &context(),
-    )?;
-    Ok(())
+#[derive(Default, Serialize)]
+pub struct Started {
+    sources: Vec<String>,
+    jobs: Vec<u64>,
 }
 
-fn email(files: &[PathBuf]) -> Result<()> {
-    let engine = Engine::open(Paths::detect())?;
-    let destination = engine
-        .paths
-        .temp()
-        .join(format!("mail-{}.zip", boxit_engine::fsx::unique_suffix()));
-    create::create(
-        &CreateRequest {
-            sources: files.to_vec(),
-            destination: destination.clone(),
-            options: CreateOptions::new(ArchiveFormat::Zip),
-            overwrite: true,
-            layout: Layout::Whole,
-        },
-        &context(),
-    )?;
-    #[cfg(windows)]
-    {
-        send_mail(&destination)
+impl Request {
+    pub fn parse(args: &[OsString], folder: Option<&Path>) -> Option<Self> {
+        if args.get(1)? != "--shell" || args.len() < 4 {
+            return None;
+        }
+        let action = match args[2].to_str()? {
+            "add-dialog" => Action::Dialog,
+            "add" | "add-zip" => Action::Pack(ArchiveFormat::Zip),
+            "add-7z" => Action::Pack(ArchiveFormat::SevenZ),
+            "extract-here" => Action::Extract(ExtractPlace::Beside),
+            "extract-to" => Action::Extract(ExtractPlace::Named),
+            "email" => Action::Email,
+            _ => return None,
+        };
+        let files = args[3..]
+            .iter()
+            .map(PathBuf::from)
+            .map(|path| match folder {
+                Some(base) if path.is_relative() => base.join(path),
+                _ => path,
+            })
+            .collect();
+        Some(Self { action, files })
     }
-    #[cfg(not(windows))]
-    {
-        let _ = destination;
-        Err(boxit_core::Error::new("shellFailed"))
+
+    pub fn dialog(&self) -> bool {
+        self.action == Action::Dialog
     }
+
+    pub fn start(self, engine: &Engine, label: &str) -> Result<Started> {
+        let owner = || Some(label.to_owned());
+        let mut started = Started::default();
+        match self.action {
+            Action::Dialog => {
+                started.sources = self.files.iter().map(|file| fsx::display(file)).collect();
+            }
+            Action::Extract(place) => {
+                for path in self.files {
+                    let folder = tasks::destination_for(&path, place, "");
+                    started
+                        .jobs
+                        .push(tasks::extract_path(&engine.jobs, path, folder, owner()));
+                }
+            }
+            Action::Pack(format) => {
+                let destination = tasks::archive_for(&self.files, format)
+                    .ok_or_else(|| Error::new("nothingToAdd"))?;
+                let request = CreateRequest {
+                    sources: self.files,
+                    destination,
+                    options: CreateOptions::new(format),
+                    overwrite: false,
+                    layout: Layout::Whole,
+                };
+                started
+                    .jobs
+                    .push(tasks::create_for(&engine.jobs, request, owner()));
+            }
+            Action::Email => {
+                let destination = engine
+                    .paths
+                    .temp()
+                    .join(format!("mail-{}.zip", fsx::unique_suffix()));
+                let shown = fsx::display(&destination);
+                let request = CreateRequest {
+                    sources: self.files,
+                    destination,
+                    options: CreateOptions::new(ArchiveFormat::Zip),
+                    overwrite: false,
+                    layout: Layout::Whole,
+                };
+                started.jobs.push(engine.jobs.spawn_for(
+                    owner(),
+                    JobKind::Create,
+                    &shown,
+                    None,
+                    move |ticket| {
+                        let result = create::create(&request, &ticket.context(budget::system(0)))?;
+                        send_mail(&request.destination)?;
+                        Ok(serde_json::json!(result))
+                    },
+                ));
+            }
+        }
+        Ok(started)
+    }
+}
+
+#[cfg(not(windows))]
+fn send_mail(_archive: &Path) -> Result<()> {
+    Err(Error::new("shellFailed"))
 }
 
 #[cfg(windows)]
@@ -201,8 +226,73 @@ fn send_mail(archive: &Path) -> Result<()> {
     }
 }
 
-/// The arguments after the program name, so a test can build the list.
-#[allow(dead_code)]
-pub fn rest(arguments: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-    arguments.into_iter().skip(1).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxit_engine::jobs::JobState;
+    use boxit_engine::Paths;
+    use std::fs;
+
+    #[test]
+    fn explorer_keeps_the_action_and_every_path() {
+        let base = Path::new("Проекты");
+        for (flag, action) in [
+            ("add", Action::Pack(ArchiveFormat::Zip)),
+            ("add-zip", Action::Pack(ArchiveFormat::Zip)),
+            ("add-7z", Action::Pack(ArchiveFormat::SevenZ)),
+            ("add-dialog", Action::Dialog),
+            ("extract-here", Action::Extract(ExtractPlace::Beside)),
+            ("extract-to", Action::Extract(ExtractPlace::Named)),
+            ("email", Action::Email),
+        ] {
+            let args = ["BoxIt.exe", "--shell", flag, "Мой архив.zip", "A B"].map(OsString::from);
+            let request = Request::parse(&args, Some(base)).unwrap();
+            assert_eq!(request.action, action);
+            assert_eq!(
+                request.files,
+                [base.join("Мой архив.zip"), base.join("A B")]
+            );
+            assert!(Request::parse(&args[..3], None).is_none());
+        }
+        let args = ["BoxIt.exe", "--shell", "register", "a"].map(OsString::from);
+        assert!(Request::parse(&args, None).is_none());
+    }
+
+    #[test]
+    fn successive_explorer_requests_share_jobs_but_not_their_windows() {
+        let root = std::env::temp_dir().join(format!("boxit-menu-{}", fsx::unique_suffix()));
+        let engine = Engine::open(Paths::at(root.join("data"))).unwrap();
+        fs::write(root.join("Мой файл.txt"), b"abc").unwrap();
+        let launch = |args: &[&str], label: &str| {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            Request::parse(&args, Some(&root))
+                .unwrap()
+                .start(&engine, label)
+                .unwrap()
+        };
+        let pack = ["BoxIt.exe", "--shell", "add-zip", "Мой файл.txt"];
+        let first = launch(&pack, "operation-a");
+        let repeat = launch(&pack, "operation-b");
+        let created = engine.jobs.wait(first.jobs[0]).unwrap();
+        assert_eq!(created.owner.as_deref(), Some("operation-a"));
+        assert_eq!(created.state, JobState::Done, "{:?}", created.error);
+        let collision = engine.jobs.wait(repeat.jobs[0]).unwrap();
+        assert_eq!(collision.owner.as_deref(), Some("operation-b"));
+        assert_eq!(collision.error.unwrap().code, "exists");
+
+        let mut args = ["BoxIt.exe", "--shell", "add-dialog", "Мой файл.zip"];
+        let dialog = launch(&args, "operation-c");
+        assert_eq!(dialog.jobs.len(), 0);
+        assert_eq!(dialog.sources, [fsx::display(&root.join("Мой файл.zip"))]);
+        args[2] = "extract-to";
+        let extraction = launch(&args, "operation-d");
+        let extracted = engine.jobs.wait(extraction.jobs[0]).unwrap();
+        assert_eq!(extracted.state, JobState::Done, "{:?}", extracted.error);
+        assert_eq!(extracted.owner.as_deref(), Some("operation-d"));
+        assert_eq!(
+            fs::read(root.join("Мой файл/Мой файл.txt")).unwrap(),
+            b"abc"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -13,20 +13,23 @@ pub enum Action {
     Open,
     ExtractTo,
     ExtractHere,
-    Add,
+    AddDialog,
+    AddZip,
+    Add7z,
     Email,
 }
 
 impl Action {
     /// Argument of `--shell`. None opens the window on the file.
-    /// Only the Windows menu calls this.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub const fn flag(self) -> Option<&'static str> {
         match self {
             Self::Open => None,
             Self::ExtractTo => Some("extract-to"),
             Self::ExtractHere => Some("extract-here"),
-            Self::Add => Some("add"),
+            Self::AddDialog => Some("add-dialog"),
+            Self::AddZip => Some("add-zip"),
+            Self::Add7z => Some("add-7z"),
             Self::Email => Some("email"),
         }
     }
@@ -36,7 +39,9 @@ impl Action {
             Self::Open => "open",
             Self::ExtractTo => "extractTo",
             Self::ExtractHere => "extractHere",
-            Self::Add => "add",
+            Self::AddDialog => "addDialog",
+            Self::AddZip => "addZip",
+            Self::Add7z => "add7z",
             Self::Email => "email",
         }
     }
@@ -71,11 +76,23 @@ fn dictionary(language: &str) -> &'static str {
     }
 }
 
-/// Shown for an archive: open it, or unpack it.
-const ARCHIVE: &[Action] = &[Action::Open, Action::ExtractTo, Action::ExtractHere];
+/// An archive can also be a source for a new archive.
+const ARCHIVE: &[Action] = &[
+    Action::Open,
+    Action::ExtractTo,
+    Action::ExtractHere,
+    Action::AddDialog,
+    Action::AddZip,
+    Action::Add7z,
+];
 
 /// Shown for a file or a folder that is not an archive.
-const PLAIN: &[Action] = &[Action::Add, Action::Email];
+const PLAIN: &[Action] = &[
+    Action::AddDialog,
+    Action::AddZip,
+    Action::Add7z,
+    Action::Email,
+];
 
 /// Extensions of one segment, the same set `ArchiveFormat` publishes.
 const EXTENSIONS: &[&str] = &[
@@ -100,7 +117,7 @@ pub fn is_archive(path: &Path) -> bool {
 /// Commands for this selection. An empty selection is treated as an archive
 /// so a menu built before the selection arrives still has the unpack lines.
 pub fn actions_for(files: &[std::path::PathBuf]) -> &'static [Action] {
-    if files.is_empty() || files.iter().all(|path| is_archive(path)) {
+    if files.iter().all(|path| is_archive(path) && !path.is_dir()) {
         ARCHIVE
     } else {
         PLAIN
@@ -127,35 +144,58 @@ mod tests {
     }
 
     #[test]
-    fn titles_match_the_dictionaries() {
+    fn titles_and_flags_match_the_shell_commands() {
         let russian: serde_json::Value =
             serde_json::from_str(include_str!("../../../src/i18n/ru.json")).expect("ru");
         let english: serde_json::Value =
             serde_json::from_str(include_str!("../../../src/i18n/en.json")).expect("en");
-        for action in [
-            Action::Open,
-            Action::ExtractTo,
-            Action::ExtractHere,
-            Action::Add,
-            Action::Email,
+        for (action, key, flag) in [
+            (Action::Open, "open", None),
+            (Action::ExtractTo, "extractTo", Some("extract-to")),
+            (Action::ExtractHere, "extractHere", Some("extract-here")),
+            (Action::AddDialog, "addDialog", Some("add-dialog")),
+            (Action::AddZip, "addZip", Some("add-zip")),
+            (Action::Add7z, "add7z", Some("add-7z")),
+            (Action::Email, "email", Some("email")),
         ] {
-            assert_eq!(
-                action.title("ru"),
-                russian["shell"][action.key()].as_str().unwrap()
-            );
-            assert_eq!(
-                action.title("en"),
-                english["shell"][action.key()].as_str().unwrap()
-            );
+            assert_eq!(action.flag(), flag);
+            assert_eq!(action.key(), key);
+            for (language, dictionary) in [("ru", &russian), ("en", &english)] {
+                let title = dictionary["shell"][key].as_str().expect(key);
+                assert_ne!(title.trim(), "");
+                assert_eq!(action.title(language), title);
+            }
         }
     }
 
     #[test]
-    fn an_archive_offers_unpack_and_a_folder_offers_packing() {
-        assert!(is_archive(Path::new("Playwrite_BR_Guides.rar")));
-        assert!(is_archive(Path::new("notes.tar.gz")));
-        assert!(!is_archive(Path::new("notes.txt")));
-        assert_eq!(actions_for(&[Path::new("a.rar").to_path_buf()]), ARCHIVE);
-        assert_eq!(actions_for(&[Path::new("photos").to_path_buf()]), PLAIN);
+    fn archives_offer_open_unpack_and_packing() {
+        let expected = [
+            Action::Open,
+            Action::ExtractTo,
+            Action::ExtractHere,
+            Action::AddDialog,
+            Action::AddZip,
+            Action::Add7z,
+        ];
+        assert_eq!(actions_for(&[]), expected);
+        assert_eq!(actions_for(&["a.RAR".into()]), expected);
+        assert_eq!(
+            actions_for(&["a.zip".into(), "notes.tar.gz".into()]),
+            expected
+        );
+    }
+
+    #[test]
+    fn files_folders_and_mixed_selections_offer_packing_and_email() {
+        let expected = [
+            Action::AddDialog,
+            Action::AddZip,
+            Action::Add7z,
+            Action::Email,
+        ];
+        assert_eq!(actions_for(&["notes.txt".into()]), expected);
+        assert_eq!(actions_for(&[".".into()]), expected);
+        assert_eq!(actions_for(&["a.7z".into(), "notes.txt".into()]), expected);
     }
 }

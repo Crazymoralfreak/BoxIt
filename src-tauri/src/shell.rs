@@ -90,7 +90,7 @@ mod registry {
         action: Option<&'static str>,
     }
 
-    const ARCHIVE_MENU: &[Entry] = &[
+    const ARCHIVE_ONLY: &[Entry] = &[
         Entry {
             id: "1open",
             label: "shell.open",
@@ -106,30 +106,44 @@ mod registry {
             label: "shell.extractHere",
             action: Some("extract-here"),
         },
+    ];
+
+    const PACK_MENU: &[Entry] = &[
         Entry {
-            id: "4add",
-            label: "shell.add",
-            action: Some("add"),
+            id: "4addDialog",
+            label: "shell.addDialog",
+            action: Some("add-dialog"),
         },
         Entry {
-            id: "5email",
+            id: "5addZip",
+            label: "shell.addZip",
+            action: Some("add-zip"),
+        },
+        Entry {
+            id: "6add7z",
+            label: "shell.add7z",
+            action: Some("add-7z"),
+        },
+        Entry {
+            id: "7email",
             label: "shell.email",
             action: Some("email"),
         },
     ];
 
-    const FOLDER_MENU: &[Entry] = &[
-        Entry {
-            id: "1add",
-            label: "shell.add",
-            action: Some("add"),
-        },
-        Entry {
-            id: "2email",
-            label: "shell.email",
-            action: Some("email"),
-        },
-    ];
+    const PLAIN_FILES: &str = r"*\shell\BoxIt.Pack";
+
+    // The wildcard also matches archives. Exclude their final extensions
+    // so only their SystemFileAssociations cascade appears in Explorer.
+    fn plain_files_filter() -> String {
+        let archive_types = extensions()
+            .into_iter()
+            .filter(|extension| !extension.contains('.'))
+            .map(|extension| format!(r#"=".{extension}""#))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        format!("NOT System.FileExtension:({archive_types})")
+    }
 
     fn line(exe: &str, action: Option<&str>) -> String {
         match action {
@@ -167,8 +181,17 @@ mod registry {
         Ok(())
     }
 
-    fn forget_store() {
+    fn forget_legacy() {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        // Older cascades used different numbers for packing and email.
+        for key in [
+            r"BoxIt.Menu\shell\4add",
+            r"BoxIt.Menu\shell\5email",
+            r"BoxIt.Folder\shell\1add",
+            r"BoxIt.Folder\shell\2email",
+        ] {
+            let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{key}"));
+        }
         let store = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CommandStore\\shell";
         for id in [
             "BoxIt.extractHere",
@@ -191,8 +214,9 @@ mod registry {
             "",
             &format!("{exe} \"%1\""),
         )?;
-        cascade(&classes, "BoxIt.Menu", &icon, &exe, ARCHIVE_MENU)?;
-        cascade(&classes, "BoxIt.Folder", &icon, &exe, FOLDER_MENU)?;
+        cascade(&classes, "BoxIt.Menu", &icon, &exe, ARCHIVE_ONLY)?;
+        cascade(&classes, "BoxIt.Menu", &icon, &exe, PACK_MENU)?;
+        cascade(&classes, "BoxIt.Folder", &icon, &exe, PACK_MENU)?;
         for extension in extensions() {
             attach(
                 &classes,
@@ -207,8 +231,10 @@ mod registry {
                 "",
             )?;
         }
+        put(&classes, PLAIN_FILES, "AppliesTo", &plain_files_filter())?;
+        attach(&classes, PLAIN_FILES, "BoxIt.Folder", &icon)?;
         attach(&classes, "Directory\\shell\\BoxIt", "BoxIt.Folder", &icon)?;
-        forget_store();
+        forget_legacy();
         Ok(())
     }
 
@@ -217,8 +243,9 @@ mod registry {
         let _ = hkcu.delete_subkey_all("Software\\Classes\\BoxIt.Archive");
         let _ = hkcu.delete_subkey_all("Software\\Classes\\BoxIt.Menu");
         let _ = hkcu.delete_subkey_all("Software\\Classes\\BoxIt.Folder");
+        let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\{PLAIN_FILES}"));
         let _ = hkcu.delete_subkey_all("Software\\Classes\\Directory\\shell\\BoxIt");
-        forget_store();
+        forget_legacy();
         let classes = classes()?;
         for extension in extensions() {
             let _ = classes.delete_subkey_all(format!(
@@ -231,6 +258,45 @@ mod registry {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wildcard_excludes_every_archive_suffix() {
+            let filter = plain_files_filter();
+            assert!(filter.starts_with("NOT System.FileExtension:("));
+            for extension in extensions() {
+                let suffix = extension.rsplit('.').next().unwrap();
+                assert!(filter.contains(&format!(r#"=".{suffix}""#)), "{extension}");
+            }
+            assert!(!filter.contains(".txt"));
+        }
+
+        #[test]
+        fn packing_entries_use_the_expected_labels_and_arguments() {
+            let entries: Vec<_> = PACK_MENU
+                .iter()
+                .map(|entry| (entry.label, line("BoxIt.exe", entry.action)))
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    (
+                        "shell.addDialog",
+                        r#"BoxIt.exe --shell add-dialog "%1""#.to_owned()
+                    ),
+                    (
+                        "shell.addZip",
+                        r#"BoxIt.exe --shell add-zip "%1""#.to_owned()
+                    ),
+                    ("shell.add7z", r#"BoxIt.exe --shell add-7z "%1""#.to_owned()),
+                    ("shell.email", r#"BoxIt.exe --shell email "%1""#.to_owned()),
+                ]
+            );
+        }
     }
 }
 

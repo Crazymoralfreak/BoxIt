@@ -87,6 +87,8 @@
       "extract": "仅当链接留在文件夹内时创建",
       "ask": "逐个询问"
     },
+    "sequential": "此格式的文件会按顺序逐个解压。",
+    "blocks": "独立的数据块会并行解压。线程数取决于压缩包的结构和可用内存。",
     "start": "解压"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "字典",
     "dictionaryAuto": "按压缩级别",
     "threads": "线程",
-    "threadsAuto": "全部（{count}）",
+    "threadsAuto": "自动（最多 {count} 个）",
     "solid": "把文件压在一起：压缩包更小，单独取出一个文件更慢",
     "volume": "分成卷",
     "volumeNone": "不分卷",
@@ -149,6 +151,16 @@
     "title": "操作",
     "empty": "没有操作",
     "clear": "移除已完成的",
+    "background": "转到后台运行",
+    "details": "详细信息",
+    "preparing": "正在准备…",
+    "finalizing": "正在完成写入…",
+    "elapsed": "已用时间",
+    "remaining": "剩余时间",
+    "processed": "已处理",
+    "currentFile": "当前文件",
+    "moreActive": "另有 {count} 项操作正在进行",
+    "rate": "速度",
     "kind": {
       "extract": "解压",
       "create": "创建",
@@ -242,6 +254,9 @@
     "extractHere": "解压到此处",
     "extractTo": "解压到文件夹",
     "add": "添加到压缩包",
+    "addDialog": "添加到压缩包…",
+    "addZip": "压缩为 ZIP",
+    "add7z": "压缩为 7z",
     "email": "压缩并发送"
   },
   "files": {

@@ -87,6 +87,8 @@
       "extract": "Klasörün içinde kalırlarsa oluştur",
       "ask": "Her birini sor"
     },
+    "sequential": "Bu biçimde dosyalar sırayla ayıklanır.",
+    "blocks": "Bağımsız bloklar paralel olarak ayıklanır. İş parçacığı sayısı arşivin yapısına ve kullanılabilir bellek miktarına bağlıdır.",
     "start": "Ayıkla"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "Sözlük",
     "dictionaryAuto": "Sıkıştırma düzeyine göre",
     "threads": "İş parçacıkları",
-    "threadsAuto": "Tümü ({count})",
+    "threadsAuto": "Otomatik (en fazla {count})",
     "solid": "Dosyaları birlikte sıkıştır: daha küçük arşiv, tek dosyaya daha yavaş erişim",
     "volume": "Birimlere böl",
     "volumeNone": "Bölme",
@@ -149,6 +151,16 @@
     "title": "İşlemler",
     "empty": "İşlem yok",
     "clear": "Bitmiş olanları kaldır",
+    "background": "Arka plana al",
+    "details": "Ayrıntılar",
+    "preparing": "Hazırlanıyor…",
+    "finalizing": "Yazma işlemi tamamlanıyor…",
+    "elapsed": "Geçen süre",
+    "remaining": "Kalan süre",
+    "processed": "İşlenen",
+    "currentFile": "Geçerli dosya",
+    "moreActive": "Devam eden diğer işlemler: {count}",
+    "rate": "Hız",
     "kind": {
       "extract": "Ayıklama",
       "create": "Oluşturma",
@@ -242,6 +254,9 @@
     "extractHere": "Buraya ayıkla",
     "extractTo": "Bir klasöre ayıkla",
     "add": "Bir arşive ekle",
+    "addDialog": "Bir arşive ekle…",
+    "addZip": "ZIP olarak sıkıştır",
+    "add7z": "7z olarak sıkıştır",
     "email": "Sıkıştır ve gönder"
   },
   "files": {

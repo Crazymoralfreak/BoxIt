@@ -5,6 +5,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, toAppError } from "../api";
 import { Dialog } from "../components/Dialog";
 import { Icon } from "../components/Icon";
+import { ThreadSelect } from "../components/ThreadSelect";
 import { baseName, formatName, methodName, useFormat } from "../format";
 import { useT } from "../i18n";
 import {
@@ -33,18 +34,20 @@ function withExtension(path: string, from: ArchiveFormat, to: ArchiveFormat): st
 
 export default function CreateDialog({
   formats,
+  cores,
   sources: given,
   choices,
   onStarted,
   onClose,
 }: {
   formats: FormatInfo[];
+  cores: number;
   /** The files and folders the dialog starts with. */
   sources: string[];
   /** The choices of the last time. */
   choices: CreateChoices;
   /** The creation is queued; the choices are the ones to remember. */
-  onStarted: (choices: CreateChoices) => void;
+  onStarted: (choices: CreateChoices, id: number) => void;
   onClose: () => void;
 }) {
   const translator = useT();
@@ -52,6 +55,7 @@ export default function CreateDialog({
   const format = useFormat();
   const writable = formats.filter((info) => info.canWrite);
   const [sources, setSources] = useState(given);
+  const [singleFile, setSingleFile] = useState<string | null>(null);
   const [formatId, setFormatId] = useState<ArchiveFormat>(
     writable.some((info) => info.id === choices.format) ? choices.format : (writable[0]?.id ?? "zip"),
   );
@@ -180,6 +184,21 @@ export default function CreateDialog({
     }
   };
 
+  // A single path can be a folder. A stream format cannot store a tree.
+  useEffect(() => {
+    let alive = true;
+    const path = sources.length === 1 ? sources[0] : null;
+    const check = path ? api.pathState(path) : Promise.resolve(null);
+    void check.catch(() => null).then((kind) => {
+      if (!alive) return;
+      setSingleFile(kind === "file" ? path : null);
+      if (sources.length && kind !== "file" && info?.singleFile) changeFormat("zip");
+    });
+    return () => {
+      alive = false;
+    };
+  }, [sources, formatId]);
+
   const add = async (folders: boolean) => {
     const chosen = await api.pickSources(folders);
     if (chosen.length > 0) {
@@ -196,7 +215,8 @@ export default function CreateDialog({
   };
 
   const mismatch = encrypts && password !== again;
-  const lonely = info?.singleFile === true && sources.length > 1;
+  const canStoreSingle = sources.length === 0 || (sources.length === 1 && sources[0] === singleFile);
+  const lonely = info?.singleFile === true && !canStoreSingle;
   const ready = sources.length > 0 && destination.trim() !== "" && !mismatch && !lonely && !busy;
 
   const submit = async (event: FormEvent) => {
@@ -218,20 +238,18 @@ export default function CreateDialog({
       if (saveName.trim() !== "" && password !== "") {
         await api.passwordSave(saveName.trim(), password);
       }
-      await api.createStart({ ...form, overwrite });
-      onStarted({ format: formatId, level });
+      const id = await api.createStart({ ...form, overwrite });
+      onStarted({ format: formatId, level }, id);
     } catch (error) {
       setFailure(toAppError(error));
       setBusy(false);
     }
   };
 
-  const cores = navigator.hardwareConcurrency || 1;
-
   return (
     <Dialog
       title={t("create.title")}
-      onClose={onClose}
+      onClose={busy ? undefined : onClose}
       wide
       footer={
         <>
@@ -242,7 +260,7 @@ export default function CreateDialog({
             </span>
           )}
           <span className="spacer" />
-          <button type="button" onClick={onClose}>
+          <button type="button" onClick={onClose} disabled={busy}>
             {t("common.cancel")}
           </button>
           <button type="submit" form="create" className="primary" disabled={!ready}>
@@ -309,7 +327,7 @@ export default function CreateDialog({
             <span>{t("create.format")}</span>
             <select value={formatId} onChange={(event) => changeFormat(event.target.value)}>
               {writable.map((candidate) => (
-                <option key={candidate.id} value={candidate.id}>
+                <option key={candidate.id} value={candidate.id} disabled={candidate.singleFile && !canStoreSingle}>
                   {formatName(candidate.id)}
                 </option>
               ))}
@@ -361,17 +379,7 @@ export default function CreateDialog({
               </select>
             </label>
           )}
-          <label className="field">
-            <span>{t("create.threads")}</span>
-            <select value={threads} onChange={(event) => setThreads(Number(event.target.value))}>
-              <option value={0}>{t("create.threadsAuto", { count: cores })}</option>
-              {Array.from({ length: cores }, (_, place) => place + 1).map((count) => (
-                <option key={count} value={count}>
-                  {count}
-                </option>
-              ))}
-            </select>
-          </label>
+          <ThreadSelect limit={cores} value={threads} onChange={setThreads} />
         </div>
 
         {(formatId === "zip" || formatId === "7z") && (

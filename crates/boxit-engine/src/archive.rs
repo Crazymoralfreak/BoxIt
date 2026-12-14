@@ -54,6 +54,9 @@ pub struct Listing {
     /// Entries share compressed streams: taking one out means decoding
     /// the ones before it.
     pub solid: bool,
+    /// Whether the reader can process independent entries or blocks together.
+    #[serde(skip)]
+    pub parallel: bool,
     /// Some content needs a password.
     pub encrypted: bool,
 }
@@ -410,6 +413,7 @@ impl Archive {
                 .map(|entry| entry.meta.size.unwrap_or(0))
                 .sum(),
             solid: self.reader.capabilities().solid,
+            parallel: self.reader.capabilities().parallel,
             encrypted: entries.iter().any(|entry| entry.encrypted),
             entries,
         })

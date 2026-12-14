@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::archive::Archive;
+use crate::jobs::{JobKind, JobState, Jobs};
 use crate::testing::{lines, plant, tree, Watch};
 
 const FORMATS: [ArchiveFormat; 6] = [
@@ -217,6 +218,61 @@ fn a_cancelled_creation_leaves_nothing_behind() {
             }
         }
     }
+}
+
+#[test]
+fn only_read_to_the_end_counts_as_a_completed_file() {
+    let root = TempDir::new().unwrap();
+    plant(root.path(), &[("full", "1234"), ("partial", "5678")]);
+    let paths = [root.path().join("full"), root.path().join("partial")];
+    let jobs = Jobs::new();
+    let id = jobs.spawn(JobKind::Create, "a.tar", None, move |ticket| {
+        let ctx = ticket.context(boxit_core::Budget::with_threads(1));
+        let gathered = gather(&paths, &[], &ctx)?;
+        let mut first = gathered.items[0].data.as_ref().unwrap().open()?;
+        let mut second = gathered.items[1].data.as_ref().unwrap().open()?;
+        first.read_exact(&mut [0; 4])?;
+        second.read_exact(&mut [0; 2])?;
+        // A zero-length request is not EOF. The second file is abandoned.
+        assert_eq!(second.read(&mut [])?, 0);
+        Err(Error::cancelled())
+    });
+    let info = jobs.wait(id).unwrap();
+    assert_eq!(info.state, JobState::Cancelled);
+    assert_eq!((info.entries_done, info.active_files), (1, 0));
+    assert_eq!(info.bytes_done, 6);
+}
+
+#[test]
+fn finalizing_includes_entries_the_writer_never_opens() {
+    let root = TempDir::new().unwrap();
+    plant(root.path(), &[("folder/empty", ""), ("folder/file", "abc")]);
+    let destination = root.path().join("a.7z");
+    let request = request(
+        vec![root.path().join("folder")],
+        &destination,
+        ArchiveFormat::SevenZ,
+    );
+    let jobs = Jobs::new();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    jobs.set_listener(Arc::new(move |info| {
+        if info.finalizing {
+            let _ = sender.send((info.clone(), destination.exists()));
+        }
+    }));
+    let id = jobs.spawn(JobKind::Create, "a.7z", None, move |ticket| {
+        let ctx = ticket.context(boxit_core::Budget::with_threads(1));
+        create(&request, &ctx)?;
+        Ok(serde_json::Value::Null)
+    });
+    let info = jobs.wait(id).unwrap();
+    assert_eq!(info.state, JobState::Done);
+    assert!(!info.finalizing);
+    let (closing, placed) = receiver.try_recv().unwrap();
+    assert!(!placed);
+    assert_eq!((closing.entries_done, closing.entries_total), (3, Some(3)));
+    assert_eq!((closing.bytes_done, closing.bytes_total), (3, Some(3)));
+    assert_eq!(closing.active_files, 0);
 }
 
 #[test]

@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, Write};
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -41,6 +42,71 @@ pub trait Progress: Send + Sync {
     fn entry(&self, _path: &str) {}
     /// More bytes of content have been processed.
     fn advance(&self, _bytes: u64) {}
+
+    /// Registers a file for [`FileProgress`]. Watches that distinguish
+    /// concurrent readers return a unique id and a counter for this reader.
+    fn start_file(&self, path: &str, _size: Option<u64>) -> Option<(u64, Arc<AtomicU64>)> {
+        self.entry(path);
+        None
+    }
+
+    /// Retires a registered reader, including on failure or cancellation.
+    fn end_file(&self, _id: u64, _completed: bool) {}
+
+    /// An entry with no data to read (including a skip) was dealt with.
+    fn entry_done(&self, path: &str) {
+        self.entry(path);
+    }
+
+    /// All entries have been processed, including any the format stored
+    /// without opening a reader. Only closing or placing the output remains.
+    fn finalizing(&self, _entries_done: u64) {}
+}
+
+/// Progress of a single stream. Only the operation's `advance` counts
+/// towards its overall total; the file counter is for display alone.
+pub struct FileProgress<'a> {
+    progress: &'a dyn Progress,
+    tracking: Option<(u64, Arc<AtomicU64>)>,
+    bytes: u64,
+}
+
+impl<'a> FileProgress<'a> {
+    pub fn new(progress: &'a dyn Progress, path: &str, size: Option<u64>) -> Self {
+        Self {
+            progress,
+            tracking: progress.start_file(path, size),
+            bytes: 0,
+        }
+    }
+
+    pub fn advance(&mut self, bytes: u64) {
+        self.progress.advance(bytes);
+        self.bytes += bytes;
+        if let Some((_, counter)) = &self.tracking {
+            // Publish the corresponding overall advance before the file count.
+            counter.store(self.bytes, Ordering::Release);
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// A dropped, unfinished stream leaves the active list but is not done.
+    pub fn finish(&mut self) {
+        if let Some((id, _)) = self.tracking.take() {
+            self.progress.end_file(id, true);
+        }
+    }
+}
+
+impl Drop for FileProgress<'_> {
+    fn drop(&mut self) {
+        if let Some((id, _)) = self.tracking.take() {
+            self.progress.end_file(id, false);
+        }
+    }
 }
 
 /// For operations nobody watches.

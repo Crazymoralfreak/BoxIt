@@ -21,11 +21,95 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Uploads need a release to exist. Creating it here, before the builds,
+  # keeps v0.0.2 untouched and gives this tag its own page.
+  open:
+    name: Open the release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "BoxIt ${version}" --notes "$(cat <<EOF
+          ## English
+
+          While an archive is packed or unpacked, BoxIt shows the current file, the time so far and an estimate of what is left. Explorer opens that same window. Its menu can open the full dialog, or pack the selection straight into ZIP or 7z. Where a format can use several cores, the dialog lets you choose how many.
+
+          Windows, x64:
+
+          - \`BoxIt_${version}_x64-setup.exe\` — installer for the current user
+          - \`BoxIt_${version}_x64-portable.zip\` — portable copy
+
+          Windows, ARM64:
+
+          - \`BoxIt_${version}_arm64-setup.exe\` — installer for the current user
+
+          macOS:
+
+          - \`BoxIt_${version}_aarch64.dmg\` — Apple Silicon
+          - \`BoxIt_${version}_x64.dmg\` — Intel
+
+          Linux, x64:
+
+          - \`BoxIt_${version}_amd64.deb\`
+          - \`BoxIt_${version}_amd64.AppImage\`
+
+          Linux, ARM64:
+
+          - \`BoxIt_${version}_arm64.deb\`
+          - \`BoxIt_${version}_aarch64.AppImage\`
+
+          \`BoxIt_${version}_aarch64.app.tar.gz\` and \`BoxIt_${version}_x64.app.tar.gz\` are what the installed Mac copy downloads. They are not disk images.
+
+          The macOS disk images are signed locally, without an Apple certificate. The Windows files are not code-signed, so SmartScreen warns on the first launch.
+
+          ## Русский
+
+          Пока архив создаётся или распаковывается, BoxIt показывает текущий файл, прошедшее время и оценку оставшегося. Проводник открывает то же окно. Его меню может открыть полный диалог или сразу сжать выделение в ZIP или 7z. Если формат умеет несколько ядер, в диалоге можно выбрать, сколько их занять.
+
+          Windows, x64:
+
+          - \`BoxIt_${version}_x64-setup.exe\` — установщик для текущего пользователя
+          - \`BoxIt_${version}_x64-portable.zip\` — портативная копия
+
+          Windows, ARM64:
+
+          - \`BoxIt_${version}_arm64-setup.exe\` — установщик для текущего пользователя
+
+          macOS:
+
+          - \`BoxIt_${version}_aarch64.dmg\` — Apple Silicon
+          - \`BoxIt_${version}_x64.dmg\` — Intel
+
+          Linux, x64:
+
+          - \`BoxIt_${version}_amd64.deb\`
+          - \`BoxIt_${version}_amd64.AppImage\`
+
+          Linux, ARM64:
+
+          - \`BoxIt_${version}_arm64.deb\`
+          - \`BoxIt_${version}_aarch64.AppImage\`
+
+          \`BoxIt_${version}_aarch64.app.tar.gz\` и \`BoxIt_${version}_x64.app.tar.gz\` скачивает уже установленная копия на Mac. Это не образы диска.
+
+          Образы macOS подписаны локально, без сертификата Apple. Файлы Windows не подписаны сертификатом подписи кода, поэтому SmartScreen предупредит при первом запуске.
+          EOF
+          )"
+
   desktop:
+    needs: open
     uses: ./.github/workflows/platforms.yml
     secrets: inherit
 
   windows:
+    needs: open
     name: Windows x64
     runs-on: windows-latest
     defaults:

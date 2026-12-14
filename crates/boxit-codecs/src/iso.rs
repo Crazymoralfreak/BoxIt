@@ -71,12 +71,14 @@ impl Disc<'_> {
 }
 
 /// A name as a file system has it: bytes of some code page, or text.
+#[derive(Debug)]
 pub(crate) enum Name {
     Bytes(Vec<u8>),
     Text(String),
 }
 
 /// A file, a folder or a link of a disc, before its path is put together.
+#[derive(Debug)]
 pub(crate) struct Node {
     /// The folder it is in, by its place in the list; none for the root.
     pub parent: Option<usize>,
@@ -1284,5 +1286,21 @@ pub(crate) mod tests {
         assert!(ridge.created.is_some());
         ridge.times(&[0x80]); // long flag, no stamps
         ridge.times(&[]);
+    }
+
+    #[test]
+    fn a_descriptor_with_no_block_size_counts_in_sectors() {
+        assert!(short_time(&[80, 2, 3, 25, 0, 0, 0]).is_none());
+        let mut sector = vec![0u8; 256];
+        let mut root = vec![0u8; RECORD];
+        root[32] = 1;
+        sector[ROOT_RECORD..ROOT_RECORD + RECORD].copy_from_slice(&root);
+        let volume = Volume::parse(&sector, false).unwrap();
+        assert_eq!(volume.block, SECTOR);
+        assert!(!volume.joliet);
+        sector[128..130].copy_from_slice(&512u16.to_le_bytes());
+        let volume = Volume::parse(&sector, true).unwrap();
+        assert_eq!((volume.block, volume.joliet), (512, true));
+        assert!(Volume::parse(&[0; 8], false).is_none());
     }
 }

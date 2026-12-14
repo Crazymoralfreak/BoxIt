@@ -163,6 +163,7 @@ enum Map {
 }
 
 /// What an entry of a file says.
+#[derive(Debug)]
 struct File {
     kind: u8,
     size: u64,
@@ -173,6 +174,7 @@ struct File {
 }
 
 /// A name in a folder and where the entry of its file is.
+#[derive(Debug)]
 struct Named {
     name: String,
     partition: u16,
@@ -651,7 +653,11 @@ pub(crate) fn list(disc: &mut Disc) -> Result<Option<Vec<Node>>> {
 
 #[cfg(test)]
 mod tests {
+    use boxit_core::{EntryKind, OpContext};
+
     use super::*;
+    use crate::iso::{Disc, Name};
+    use crate::source::Source;
     use crate::stored::Extent;
 
     fn tag(kind: u16) -> [u8; 16] {
@@ -697,10 +703,15 @@ mod tests {
         assert_eq!(time(&stamp, 0), None);
         stamp[4] = 1;
         stamp[5] = 1;
-        // A known zone of +60 minutes.
+        // An hour the clock does not have.
+        stamp[6] = 25;
+        assert_eq!(time(&stamp, 0), None);
+        stamp[6] = 1;
+        stamp[9] = 255;
+        // A known zone of +60 minutes; the fraction is kept within a second.
         let zone = (1u16 << 12) | 0x3C;
         stamp[0..2].copy_from_slice(&zone.to_le_bytes());
-        assert!(time(&stamp, 0).is_some());
+        assert_eq!(time(&stamp, 0).unwrap().nanos, 999_999_999);
         // Zone of -2047 minutes: treated as unknown.
         stamp[0..2].copy_from_slice(&((1u16 << 12) | 0x801u16).to_le_bytes());
         assert!(time(&stamp, 0).is_some());
@@ -752,6 +763,25 @@ mod tests {
                 },
             ])
         );
+        // A skip that lands in the middle of a hole, then spills into the next run.
+        let hole = [
+            Extent::hole(20),
+            Extent {
+                offset: 5,
+                length: 5,
+            },
+        ];
+        assert_eq!(part(&hole, 4, 6), Some(vec![Extent::hole(6)]));
+        assert_eq!(
+            part(&hole, 18, 4),
+            Some(vec![
+                Extent::hole(2),
+                Extent {
+                    offset: 5,
+                    length: 2,
+                },
+            ])
+        );
     }
 
     #[test]
@@ -774,5 +804,700 @@ mod tests {
         assert!(tagged(&tag(TAG_POINTER), TAG_POINTER));
         assert!(tagged(&tag(TAG_TERMINATOR), TAG_TERMINATOR));
         assert!(tagged(&tag(TAG_MORE_EXTENTS), TAG_MORE_EXTENTS));
+    }
+
+    const BLOCK: usize = 512;
+
+    fn seal(bytes: &mut [u8], kind: u16) {
+        bytes[0..2].copy_from_slice(&kind.to_le_bytes());
+        bytes[4] = 0;
+        let sum = bytes[..16]
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at != 4)
+            .fold(0u8, |sum, (_, byte)| sum.wrapping_add(*byte));
+        bytes[4] = sum;
+    }
+
+    fn clock() -> [u8; 12] {
+        let mut stamp = [0u8; 12];
+        stamp[0..2].copy_from_slice(&((1u16 << 12) | 60).to_le_bytes());
+        stamp[2..4].copy_from_slice(&2020u16.to_le_bytes());
+        stamp[4] = 1;
+        stamp[5] = 2;
+        stamp[6] = 3;
+        stamp[7] = 4;
+        stamp[8] = 5;
+        stamp
+    }
+
+    fn put(bytes: &mut [u8], at: usize, value: impl AsRef<[u8]>) {
+        let value = value.as_ref();
+        bytes[at..at + value.len()].copy_from_slice(value);
+    }
+
+    fn short_ad(length: u32, block: u32, kind: u8) -> [u8; 8] {
+        let word = (u32::from(kind) << 30) | (length & 0x3FFF_FFFF);
+        let mut ad = [0u8; 8];
+        put(&mut ad, 0, word.to_le_bytes());
+        put(&mut ad, 4, block.to_le_bytes());
+        ad
+    }
+
+    fn long_ad(length: u32, block: u32, partition: u16, kind: u8) -> [u8; 16] {
+        let mut ad = [0u8; 16];
+        ad[..8].copy_from_slice(&short_ad(length, block, kind));
+        put(&mut ad, 8, partition.to_le_bytes());
+        ad
+    }
+
+    fn wide_ad(length: u32, block: u32, partition: u16, kind: u8) -> [u8; 20] {
+        let word = (u32::from(kind) << 30) | (length & 0x3FFF_FFFF);
+        let mut ad = [0u8; 20];
+        put(&mut ad, 0, word.to_le_bytes());
+        put(&mut ad, 12, block.to_le_bytes());
+        put(&mut ad, 16, partition.to_le_bytes());
+        ad
+    }
+
+    /// A file entry. `alloc` is the list of extents, or the bytes of a file
+    /// that is stored in the entry itself.
+    fn entry(tag_kind: u16, kind: u8, flags: u16, size: u64, alloc: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; BLOCK];
+        bytes[27] = kind;
+        put(&mut bytes, 34, flags.to_le_bytes());
+        put(&mut bytes, 56, size.to_le_bytes());
+        let extended = tag_kind == TAG_EXTENDED_FILE;
+        let (times, lengths) = if extended { (80, 208) } else { (72, 168) };
+        let stamp = clock();
+        put(&mut bytes, times, stamp);
+        put(&mut bytes, times + 12, stamp);
+        if extended {
+            put(&mut bytes, times + 24, stamp);
+        }
+        put(&mut bytes, lengths + 4, (alloc.len() as u32).to_le_bytes());
+        let start = lengths + 8;
+        bytes[start..start + alloc.len()].copy_from_slice(alloc);
+        seal(&mut bytes, tag_kind);
+        bytes
+    }
+
+    fn fid(flags: u8, name: &str, block: u32) -> Vec<u8> {
+        let mut ident = vec![8];
+        ident.extend(name.as_bytes());
+        let length = ident.len();
+        let whole = (NAME_HEAD + length).next_multiple_of(4);
+        let mut rec = vec![0u8; whole];
+        rec[..16].copy_from_slice(&tag(TAG_NAME));
+        rec[18] = flags;
+        rec[19] = u8::try_from(length).unwrap();
+        put(&mut rec, 24, block.to_le_bytes());
+        rec[NAME_HEAD..NAME_HEAD + length].copy_from_slice(&ident);
+        rec
+    }
+
+    fn descriptor(kind: u16, fill: impl FnOnce(&mut [u8])) -> Vec<u8> {
+        let mut bytes = vec![0u8; BLOCK];
+        fill(&mut bytes);
+        seal(&mut bytes, kind);
+        bytes
+    }
+
+    fn place(image: &mut [u8], sector: usize, bytes: &[u8]) {
+        let at = sector * BLOCK;
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn type1(number: u16) -> Vec<u8> {
+        let mut map = vec![1, 6, 0, 0, 0, 0];
+        put(&mut map, 4, number.to_le_bytes());
+        map
+    }
+
+    fn type2(name: &str, number: u16, entry: Option<(u32, u32)>) -> Vec<u8> {
+        let mut map = vec![2, 0, 0, 0, 0];
+        map.extend(name.as_bytes());
+        map.resize(if entry.is_some() { 48 } else { 40 }, 0);
+        map[1] = u8::try_from(map.len()).unwrap();
+        put(&mut map, 38, number.to_le_bytes());
+        if let Some((entry, copy)) = entry {
+            put(&mut map, 40, entry.to_le_bytes());
+            put(&mut map, 44, copy.to_le_bytes());
+        }
+        map
+    }
+
+    fn logical(block: u32, set_block: u32, set_partition: u16, maps: &[u8], count: u32) -> Vec<u8> {
+        descriptor(TAG_LOGICAL_VOLUME, |bytes| {
+            put(bytes, 212, block.to_le_bytes());
+            put(bytes, 252, set_block.to_le_bytes());
+            put(bytes, 256, set_partition.to_le_bytes());
+            put(bytes, 264, (maps.len() as u32).to_le_bytes());
+            put(bytes, 268, count.to_le_bytes());
+            bytes[440..440 + maps.len()].copy_from_slice(maps);
+        })
+    }
+
+    fn with_disc<T>(bytes: Vec<u8>, body: impl FnOnce(&mut Disc) -> T) -> T {
+        let source = Source::memory("disc.iso", bytes);
+        let ctx = OpContext::silent();
+        let reader = source.reader().unwrap();
+        let mut disc = Disc {
+            reader,
+            size: source.size(),
+            ctx: &ctx,
+        };
+        body(&mut disc)
+    }
+
+    fn with_volume<T>(
+        bytes: Vec<u8>,
+        block: u64,
+        maps: Vec<Map>,
+        body: impl FnOnce(&mut Volume) -> T,
+    ) -> T {
+        with_disc(bytes, |disc| {
+            let mut volume = Volume { disc, block, maps };
+            body(&mut volume)
+        })
+    }
+
+    fn plain(length: u64) -> Vec<Map> {
+        vec![Map::Plain { start: 0, length }]
+    }
+
+    fn detail(error: boxit_core::Error) -> String {
+        error.params["detail"].clone()
+    }
+
+    trait Expected<T> {
+        fn fail(self) -> boxit_core::Error;
+    }
+
+    impl<T> Expected<T> for Result<T> {
+        fn fail(self) -> boxit_core::Error {
+            match self {
+                Err(error) => error,
+                Ok(_) => panic!("an error was expected"),
+            }
+        }
+    }
+
+    fn text_name(node: &Node) -> &str {
+        match &node.name {
+            Name::Text(text) => text,
+            Name::Bytes(bytes) => panic!("a name left as bytes: {bytes:?}"),
+        }
+    }
+
+    /// Partition at sector 280, descriptors at 256, files in the blocks after.
+    fn volume(maps: &[u8], count: u32, set_partition: u16) -> Vec<u8> {
+        let mut dir = Vec::new();
+        dir.extend(fid(NAME_PARENT, "", 0));
+        dir.extend(fid(NAME_DELETED, "gone", 9));
+        dir.extend(fid(0, "hi", 3));
+        dir.extend(fid(0, "sub", 4));
+        dir.extend(fid(0, "to", 5));
+        dir.extend(fid(0, "rt", 6));
+        dir.extend(fid(0, "dev", 7));
+        dir.extend(fid(0, "z", 8));
+        dir.extend(fid(0, "loop", 1));
+        let root = entry(
+            TAG_FILE,
+            KIND_FOLDER,
+            0,
+            dir.len() as u64,
+            &short_ad(dir.len() as u32, 2, 0),
+        );
+        let mut path = Vec::new();
+        path.extend([1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]);
+        path.extend([5, 2, 0, 0, 8, b'x', 5, 4, 0, 0, 1]);
+        let mut image = vec![0u8; (280 + 16) * BLOCK];
+        place(
+            &mut image,
+            256,
+            &descriptor(TAG_ANCHOR, |bytes| {
+                put(bytes, 16, (3 * BLOCK as u32).to_le_bytes());
+                put(bytes, 20, 257u32.to_le_bytes());
+            }),
+        );
+        place(
+            &mut image,
+            257,
+            &descriptor(TAG_PARTITION, |bytes| {
+                put(bytes, 22, 0u16.to_le_bytes());
+                put(bytes, 188, 280u32.to_le_bytes());
+                put(bytes, 192, 16u32.to_le_bytes());
+            }),
+        );
+        place(
+            &mut image,
+            258,
+            &logical(512, 0, set_partition, maps, count),
+        );
+        place(&mut image, 259, &descriptor(TAG_TERMINATOR, |_| {}));
+        place(
+            &mut image,
+            280,
+            &descriptor(TAG_FILE_SET, |bytes| {
+                put(bytes, 404, 1u32.to_le_bytes());
+                put(bytes, 408, 0u16.to_le_bytes());
+            }),
+        );
+        place(&mut image, 281, &root);
+        place(&mut image, 282, &dir);
+        place(
+            &mut image,
+            283,
+            &entry(TAG_EXTENDED_FILE, KIND_FILE, 3, 2, b"hi"),
+        );
+        place(&mut image, 284, &entry(TAG_FILE, KIND_FOLDER, 0, 0, &[]));
+        place(
+            &mut image,
+            285,
+            &entry(TAG_FILE, KIND_LINK, 3, path.len() as u64, &path),
+        );
+        place(
+            &mut image,
+            286,
+            &entry(TAG_FILE, KIND_REAL_TIME, 3, 1, b"Z"),
+        );
+        place(&mut image, 287, &entry(TAG_FILE, 6, 0, 0, &[]));
+        place(&mut image, 288, &entry(TAG_FILE, 0, 3, 1, b"0"));
+        image
+    }
+
+    #[test]
+    fn a_udf_volume_lists_files_folders_and_links() {
+        let image = volume(&type1(0), 1, 0);
+        let nodes = with_disc(image.clone(), |disc| list(disc).unwrap()).unwrap();
+        let names: Vec<_> = nodes.iter().map(text_name).collect();
+        assert_eq!(names, ["hi", "sub", "to", "rt", "z"]);
+        assert_eq!(nodes[0].kind, EntryKind::File);
+        assert_eq!(nodes[0].size, 2);
+        assert!(nodes[0].created.is_some());
+        assert!(nodes[0].modified.is_some());
+        assert_eq!(nodes[0].extents.len(), 1);
+        assert_eq!(nodes[1].kind, EntryKind::Directory);
+        assert_eq!(nodes[2].kind, EntryKind::Symlink);
+        match &nodes[2].target {
+            Some(Name::Text(target)) => assert_eq!(target, "/.././x"),
+            other => panic!("link target {other:?}"),
+        }
+        assert_eq!(nodes[3].size, 1);
+        assert_eq!(nodes[4].extents[0].length, 1);
+
+        // A sparable partition is the plain one it names.
+        let mut sparable = image.clone();
+        place(
+            &mut sparable,
+            258,
+            &logical(512, 0, 0, &type2("*UDF Sparable Partition", 0, None), 1),
+        );
+        assert_eq!(
+            with_disc(sparable, |disc| list(disc).unwrap())
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // Metadata that names no partition is left unread; the plain one still lists.
+        let mut unread = image.clone();
+        let maps = [type1(0), type2("*UDF Metadata Partition", 99, Some((1, 1)))].concat();
+        place(&mut unread, 258, &logical(512, 0, 0, &maps, 2));
+        assert_eq!(
+            with_disc(unread, |disc| list(disc).unwrap()).unwrap().len(),
+            5
+        );
+
+        // The folders live in a file of the plain partition.
+        let mut meta = vec![0u8; (280 + 8) * BLOCK];
+        place(
+            &mut meta,
+            256,
+            &descriptor(TAG_ANCHOR, |bytes| {
+                put(bytes, 16, (3 * BLOCK as u32).to_le_bytes());
+                put(bytes, 20, 257u32.to_le_bytes());
+            }),
+        );
+        place(
+            &mut meta,
+            257,
+            &descriptor(TAG_PARTITION, |bytes| {
+                put(bytes, 188, 280u32.to_le_bytes());
+                put(bytes, 192, 8u32.to_le_bytes());
+            }),
+        );
+        let maps = [type1(0), type2("*UDF Metadata Partition", 0, Some((1, 1)))].concat();
+        place(&mut meta, 258, &logical(512, 0, 1, &maps, 2));
+        place(&mut meta, 259, &descriptor(TAG_TERMINATOR, |_| {}));
+        place(
+            &mut meta,
+            281,
+            &entry(TAG_FILE, KIND_FILE, 0, 512, &short_ad(512, 2, 0)),
+        );
+        place(
+            &mut meta,
+            282,
+            &descriptor(TAG_FILE_SET, |bytes| {
+                put(bytes, 404, 3u32.to_le_bytes());
+            }),
+        );
+        place(&mut meta, 283, &entry(TAG_FILE, KIND_FOLDER, 0, 0, &[]));
+        assert_eq!(
+            with_disc(meta, |disc| list(disc).unwrap()).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_udf_volume_that_cannot_be_read_says_why() {
+        assert!(with_disc(vec![0; 100], |disc| list(disc).unwrap()).is_none());
+        let mut image = volume(&type1(0), 1, 0);
+        image[256 * BLOCK..256 * BLOCK + 16].fill(0);
+        assert!(with_disc(image.clone(), |disc| list(disc).unwrap()).is_none());
+
+        let mut undescribed = volume(&type1(0), 1, 0);
+        undescribed[258 * BLOCK..259 * BLOCK].fill(0);
+        let error = with_disc(undescribed, |disc| list(disc)).fail();
+        assert!(detail(error).contains("not described"));
+
+        let mut sizes = volume(&type1(0), 1, 0);
+        put(&mut sizes, 258 * BLOCK + 212, 1024u32.to_le_bytes());
+        let error = with_disc(sizes, |disc| list(disc)).fail();
+        assert!(detail(error).contains("blocks of two sizes"));
+
+        let virtual_map = type2("*UDF Virtual Partition", 0, None);
+        let error = with_disc(volume(&virtual_map, 1, 0), |disc| list(disc)).fail();
+        assert!(detail(error).contains("piece by piece"));
+
+        let unknown = type2("*UDF Unknown Partition", 0, None);
+        let error = with_disc(volume(&unknown, 1, 0), |disc| list(disc)).fail();
+        assert!(detail(error).contains("unknown kind"));
+
+        let error = with_disc(volume(&[4, 6, 0, 0, 0, 0], 1, 0), |disc| list(disc)).fail();
+        assert!(detail(error).contains("unknown kind"));
+
+        let error = with_disc(volume(&type1(7), 1, 0), |disc| list(disc)).fail();
+        assert!(detail(error).contains("not described"));
+
+        // The anchor names a sequence that ends before it starts.
+        let mut image = volume(&type1(0), 1, 0);
+        place(&mut image, 256, &descriptor(TAG_ANCHOR, |_| {}));
+        let error = with_disc(image, |disc| list(disc)).fail();
+        assert!(detail(error).contains("not described"));
+
+        let mut image = volume(&type1(0), 1, 0);
+        place(&mut image, 280, &descriptor(TAG_ANCHOR, |_| {}));
+        let error = with_disc(image, |disc| list(disc)).fail();
+        assert!(detail(error).contains("set of files is not where"));
+
+        let mut image = volume(&type1(0), 1, 0);
+        place(&mut image, 281, &entry(TAG_FILE, KIND_FILE, 0, 0, &[]));
+        let error = with_disc(image, |disc| list(disc)).fail();
+        assert!(detail(error).contains("root is not a folder"));
+    }
+
+    #[test]
+    fn the_anchor_is_whichever_block_size_carries_it() {
+        let mut image = vec![0u8; 257 * 1024];
+        let mut mark = vec![0u8; 1024];
+        seal(&mut mark, TAG_ANCHOR);
+        let at = 256 * 1024;
+        image[at..at + 1024].copy_from_slice(&mark);
+        let (block, _) = with_disc(image, |disc| anchor(disc).unwrap()).unwrap();
+        assert_eq!(block, 1024);
+    }
+
+    #[test]
+    fn volume_descriptors_redirect_replace_and_stop() {
+        let empty = with_disc(vec![0; 512], |disc| describe(disc, 512, &[0; 8]).unwrap());
+        assert!(empty.logical.is_none());
+        assert!(empty.partitions.is_empty());
+
+        let mut image = vec![0u8; 8 * BLOCK];
+        place(
+            &mut image,
+            0,
+            &descriptor(TAG_PARTITION, |bytes| {
+                put(bytes, 22, 1u16.to_le_bytes());
+                put(bytes, 188, 1u32.to_le_bytes());
+                put(bytes, 192, 1u32.to_le_bytes());
+            }),
+        );
+        place(
+            &mut image,
+            1,
+            &descriptor(TAG_PARTITION, |bytes| {
+                put(bytes, 22, 1u16.to_le_bytes());
+                put(bytes, 188, 4u32.to_le_bytes());
+                put(bytes, 192, 2u32.to_le_bytes());
+            }),
+        );
+        place(&mut image, 2, &descriptor(TAG_TERMINATOR, |_| {}));
+        place(
+            &mut image,
+            3,
+            &descriptor(TAG_PARTITION, |bytes| {
+                put(bytes, 22, 9u16.to_le_bytes());
+            }),
+        );
+        let anchor = descriptor(TAG_ANCHOR, |bytes| {
+            put(bytes, 16, (3 * BLOCK as u32).to_le_bytes());
+        });
+        let described = with_disc(image, |disc| describe(disc, 512, &anchor).unwrap());
+        assert_eq!(described.partitions, vec![(1, 4, 2)]);
+
+        let mut image = vec![0u8; 8 * BLOCK];
+        place(
+            &mut image,
+            0,
+            &descriptor(TAG_POINTER, |bytes| {
+                put(bytes, 20, (2 * BLOCK as u32).to_le_bytes());
+                put(bytes, 24, 4u32.to_le_bytes());
+            }),
+        );
+        place(
+            &mut image,
+            4,
+            &descriptor(TAG_PARTITION, |bytes| {
+                put(bytes, 22, 3u16.to_le_bytes());
+                put(bytes, 188, 1u32.to_le_bytes());
+                put(bytes, 192, 1u32.to_le_bytes());
+            }),
+        );
+        place(&mut image, 5, &descriptor(TAG_TERMINATOR, |_| {}));
+        let anchor = descriptor(TAG_ANCHOR, |bytes| {
+            put(bytes, 16, (BLOCK as u32).to_le_bytes());
+        });
+        let described = with_disc(image, |disc| describe(disc, 512, &anchor).unwrap());
+        assert_eq!(described.partitions, vec![(3, 1, 1)]);
+
+        let mut image = vec![0u8; 2 * BLOCK];
+        place(
+            &mut image,
+            0,
+            &descriptor(TAG_LOGICAL_VOLUME, |bytes| {
+                put(bytes, 264, 200u32.to_le_bytes());
+            }),
+        );
+        let anchor = descriptor(TAG_ANCHOR, |bytes| {
+            put(bytes, 16, (BLOCK as u32).to_le_bytes());
+        });
+        let described = with_disc(image, |disc| describe(disc, 512, &anchor).unwrap());
+        assert_eq!(described.logical.unwrap().len(), 440 + 200);
+
+        let mut image = vec![0u8; BLOCK];
+        place(
+            &mut image,
+            0,
+            &descriptor(TAG_LOGICAL_VOLUME, |bytes| {
+                put(bytes, 264, 70_000u32.to_le_bytes());
+            }),
+        );
+        let described = with_disc(image, |disc| describe(disc, 512, &anchor).unwrap());
+        assert_eq!(described.logical.unwrap().len(), BLOCK);
+
+        let anchor = descriptor(TAG_ANCHOR, |_| {});
+        let described = with_disc(vec![0; BLOCK], |disc| describe(disc, 512, &anchor).unwrap());
+        assert!(described.logical.is_none());
+    }
+
+    #[test]
+    fn file_entries_and_extents_follow_every_shape() {
+        let stored = entry(TAG_FILE, KIND_FILE, 3, 2, b"hi");
+        let file = with_volume(stored.clone(), 512, plain(512), |volume| {
+            volume.file(0, 0).unwrap()
+        });
+        assert_eq!(file.extents[0].offset, 176);
+        assert_eq!(file.extents[0].length, 2);
+        assert!(file.modified.is_some());
+        assert!(file.created.is_none());
+
+        let extended = entry(TAG_EXTENDED_FILE, KIND_FILE, 3, 0, &[]);
+        let file = with_volume(extended, 512, plain(512), |volume| {
+            volume.file(0, 0).unwrap()
+        });
+        assert!(file.extents.is_empty());
+        assert!(file.created.is_some());
+
+        let error = with_volume(
+            stored,
+            512,
+            vec![Map::File(vec![Extent::hole(512)])],
+            |volume| volume.file(0, 0),
+        )
+        .fail();
+        assert!(detail(error).contains("not one"));
+
+        let mut bytes = entry(TAG_FILE, KIND_FILE, 3, 50, b"tiny");
+        // `entry` already sealed a listed length of 4; say the file is larger.
+        put(&mut bytes, 56, 50u64.to_le_bytes());
+        seal(&mut bytes, TAG_FILE);
+        let error = with_volume(bytes, 512, plain(512), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("larger than the entry"));
+
+        let mut fat = entry(TAG_FILE, KIND_FILE, 0, 0, &[]);
+        put(&mut fat, 172, 400u32.to_le_bytes());
+        seal(&mut fat, TAG_FILE);
+        let error = with_volume(fat, 512, plain(512), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("larger than its block"));
+
+        let odd = entry(TAG_FILE, KIND_FILE, 7, 0, &[]);
+        let error = with_volume(odd, 512, plain(512), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("unknown shape"));
+
+        let error = with_volume(vec![0; 64], 64, plain(64), |volume| volume.file(0, 0)).fail();
+        let text = detail(error);
+        assert!(
+            text.contains("not one") || text.contains("cut short"),
+            "{text}"
+        );
+        let mut tagged = vec![0u8; 64];
+        seal(&mut tagged, TAG_FILE);
+        let error = with_volume(tagged, 64, plain(64), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("cut short"));
+
+        let recorded = entry(TAG_FILE, KIND_FILE, 0, 4, &short_ad(4, 0, 0));
+        let file = with_volume(recorded, 512, plain(512), |volume| {
+            volume.file(0, 0).unwrap()
+        });
+        assert_eq!(
+            file.extents,
+            vec![Extent {
+                offset: 0,
+                length: 4
+            }]
+        );
+
+        let early = entry(TAG_FILE, KIND_FILE, 0, 4, &short_ad(0, 0, 0));
+        let file = with_volume(early, 512, plain(512), |volume| volume.file(0, 0).unwrap());
+        assert_eq!(file.extents, vec![Extent::hole(4)]);
+
+        let spared = entry(TAG_FILE, KIND_FILE, 0, 6, &short_ad(6, 0, 1));
+        let file = with_volume(spared, 512, plain(512), |volume| volume.file(0, 0).unwrap());
+        assert_eq!(file.extents, vec![Extent::hole(6)]);
+
+        let long = entry(TAG_FILE, KIND_FILE, 1, 4, &long_ad(4, 0, 0, 0));
+        let file = with_volume(long, 512, plain(512), |volume| volume.file(0, 0).unwrap());
+        assert_eq!(file.extents[0].length, 4);
+
+        let wide = entry(TAG_FILE, KIND_FILE, 2, 4, &wide_ad(4, 0, 0, 0));
+        let file = with_volume(wide, 512, plain(512), |volume| volume.file(0, 0).unwrap());
+        assert_eq!(file.extents[0].length, 4);
+
+        let mut image = vec![0u8; 2 * BLOCK];
+        let head = entry(TAG_FILE, KIND_FILE, 0, 4, &short_ad(8, 1, 3));
+        image[..BLOCK].copy_from_slice(&head);
+        let more = descriptor(TAG_MORE_EXTENTS, |bytes| {
+            put(bytes, 20, 8u32.to_le_bytes());
+            bytes[24..32].copy_from_slice(&short_ad(4, 0, 0));
+        });
+        image[BLOCK..].copy_from_slice(&more);
+        let file = with_volume(image, 512, plain(1024), |volume| volume.file(0, 0).unwrap());
+        assert_eq!(
+            file.extents,
+            vec![Extent {
+                offset: 0,
+                length: 4
+            }]
+        );
+
+        let mut image = vec![0u8; 2 * BLOCK];
+        image[..BLOCK].copy_from_slice(&head);
+        let error = with_volume(image, 512, plain(1024), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("goes on nowhere"));
+
+        let mut image = vec![0u8; 2 * BLOCK];
+        image[..BLOCK].copy_from_slice(&head);
+        image[BLOCK..].copy_from_slice(&descriptor(TAG_MORE_EXTENTS, |bytes| {
+            put(bytes, 20, 10_000u32.to_le_bytes());
+        }));
+        let error = with_volume(image, 512, plain(1024), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("longer than its block"));
+
+        let mut image = vec![0u8; 2 * BLOCK];
+        image[..BLOCK].copy_from_slice(&head);
+        image[BLOCK..].copy_from_slice(&descriptor(TAG_MORE_EXTENTS, |bytes| {
+            put(bytes, 20, 8u32.to_le_bytes());
+            bytes[24..32].copy_from_slice(&short_ad(8, 1, 3));
+        }));
+        let error = with_volume(image, 512, plain(1024), |volume| volume.file(0, 0)).fail();
+        assert!(detail(error).contains("never ends"));
+
+        let error = with_volume(
+            vec![0; 16],
+            512,
+            vec![Map::Unread("UDF: a disc written piece by piece")],
+            |volume| volume.pieces(0, 0, 1),
+        )
+        .fail();
+        assert_eq!(error.code, "unsupportedArchive");
+        let error =
+            with_volume(vec![0; 16], 512, plain(16), |volume| volume.pieces(3, 0, 1)).fail();
+        assert!(detail(error).contains("outside of its partition"));
+        assert!(with_volume(vec![0; 16], 512, plain(512), |volume| volume.read(0, 0)).is_err());
+    }
+
+    #[test]
+    fn folders_and_links_stop_at_what_they_cannot_hold() {
+        let blank = plain_file(0, Vec::new());
+        assert!(
+            with_volume(vec![0; 8], 512, plain(8), |volume| volume.folder(&blank))
+                .unwrap()
+                .is_empty()
+        );
+        let short = plain_file(
+            10,
+            vec![Extent {
+                offset: 0,
+                length: 10,
+            }],
+        );
+        let error = with_volume(vec![0; 32], 512, plain(32), |volume| volume.folder(&short)).fail();
+        assert!(detail(error).contains("not a name"));
+
+        let mut names = fid(0, "a", 1);
+        names.extend(fid(NAME_PARENT, "up", 0));
+        names[0] ^= 0xFF;
+        let broken = plain_file(
+            names.len() as u64,
+            vec![Extent {
+                offset: 0,
+                length: names.len() as u64,
+            }],
+        );
+        let error = with_volume(names, 512, plain(64), |volume| volume.folder(&broken)).fail();
+        assert!(detail(error).contains("not a name"));
+
+        let too_long = plain_file(MAX_LINK_TARGET + 1, Vec::new());
+        let error = with_volume(vec![0; 8], 512, plain(8), |volume| volume.link(&too_long)).fail();
+        assert!(detail(error).contains("too long"));
+
+        let mut path = vec![5, 1, 0, 0, b'8'];
+        path.extend([5, 3, 0, 0, b'a']);
+        let link = plain_file(
+            path.len() as u64,
+            vec![Extent {
+                offset: 0,
+                length: path.len() as u64,
+            }],
+        );
+        let target = with_volume(path, 512, plain(16), |volume| volume.link(&link)).unwrap();
+        assert!(
+            target.is_empty() || target.contains('8') || target.contains('a'),
+            "{target:?}"
+        );
+    }
+
+    fn plain_file(size: u64, extents: Vec<Extent>) -> File {
+        File {
+            kind: KIND_FILE,
+            size,
+            modified: None,
+            accessed: None,
+            created: None,
+            extents,
+        }
     }
 }

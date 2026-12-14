@@ -267,3 +267,246 @@ impl Index {
         Ok(index)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_file_rejects_impossible_metadata() {
+        let mut out = Vec::new();
+        let long = "x".repeat(MAX_TEXT + 1);
+        let mut meta = EntryMeta::file(&long, 1);
+        assert!(put_file(&mut out, 0, 1, &meta).is_err());
+
+        meta = EntryMeta::file("a", 1);
+        meta.kind = EntryKind::Symlink;
+        assert!(put_file(&mut out, 0, 1, &meta).is_err());
+
+        meta = EntryMeta::symlink("a", "b");
+        meta.modified = Some(Timestamp {
+            seconds: 1,
+            nanos: 1_000_000_000,
+        });
+        assert!(put_file(&mut out, 0, 0, &meta).is_err());
+    }
+
+    #[test]
+    fn check_size_enforces_the_index_ceiling() {
+        assert!(check_size(MAX_ENTRIES, 0, 0).is_ok());
+        assert_eq!(
+            check_size(MAX_ENTRIES + 1, 0, 0).unwrap_err().code,
+            "notEnoughMemory"
+        );
+        assert_eq!(
+            check_size(0, MAX_ENTRIES + 1, 0).unwrap_err().code,
+            "notEnoughMemory"
+        );
+        assert_eq!(
+            check_size(0, 0, MAX_INDEX + 1).unwrap_err().code,
+            "notEnoughMemory"
+        );
+    }
+
+    #[test]
+    fn parse_rejects_truncated_and_inconsistent_indexes() {
+        let ctx = OpContext::silent();
+        assert!(Index::parse(&[], HEADER, &ctx).is_err());
+        assert!(Index::parse(&[0; 7], HEADER, &ctx).is_err());
+
+        let mut bytes = Vec::new();
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(HEADER.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.extend(4u64.to_le_bytes());
+        bytes.push(4);
+        bytes.extend(0u32.to_le_bytes());
+        match Index::parse(&bytes, HEADER + 4, &ctx) {
+            Err(error) => assert_eq!(error.code, "unsupportedMethod"),
+            Ok(_) => panic!("expected unsupported method"),
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(b"a");
+        assert!(Index::parse(&bytes, HEADER, &ctx).is_err());
+    }
+
+    #[test]
+    fn load_rejects_bad_headers_and_footers() {
+        let ctx = OpContext::silent();
+        let tiny = Source::memory("a.boxit", vec![0; 8]);
+        assert!(Index::load(&tiny, &ctx).is_err());
+
+        let mut bytes = Vec::new();
+        bytes.extend(boxit_core::format::BOXIT_MAGIC);
+        bytes.extend(99u16.to_le_bytes());
+        bytes.extend([0u8; 20]);
+        let wrong = Source::memory("a.boxit", bytes);
+        match Index::load(&wrong, &ctx) {
+            Err(error) => assert_eq!(error.code, "unsupportedFormat"),
+            Ok(_) => panic!("expected unsupported format"),
+        }
+
+        let mut bytes = Vec::new();
+        bytes.extend(boxit_core::format::BOXIT_MAGIC);
+        bytes.extend(VERSION);
+        bytes.extend([0u8; 20]);
+        let short = Source::memory("a.boxit", bytes);
+        assert!(Index::load(&short, &ctx).is_err());
+    }
+
+    fn wrap(index: &[u8]) -> Vec<u8> {
+        wrap_at(index, 0)
+    }
+
+    fn wrap_at(index: &[u8], payload: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(boxit_core::format::BOXIT_MAGIC);
+        out.extend(VERSION);
+        out.resize(HEADER as usize + payload, 0);
+        let offset = out.len() as u64;
+        out.extend(index);
+        out.extend(offset.to_le_bytes());
+        out.extend((index.len() as u64).to_le_bytes());
+        out.extend(crc32fast::hash(index).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_well_formed_index_loads_and_a_broken_one_does_not() {
+        let ctx = OpContext::silent();
+        let empty = wrap(&{
+            let mut index = Vec::new();
+            index.extend(0u32.to_le_bytes());
+            index.extend(0u32.to_le_bytes());
+            index
+        });
+        let loaded = Index::load(&Source::memory("empty.boxit", empty.clone()), &ctx).unwrap();
+        assert!(loaded.files.is_empty());
+
+        let mut files = Vec::new();
+        let mut meta = EntryMeta::file("a", 4);
+        meta.modified = Some(Timestamp::from_seconds(10));
+        meta.unix_mode = Some(0o644);
+        meta.windows_attributes = Some(0x20);
+        put_file(&mut files, 0, 4, &meta).unwrap();
+        put_file(&mut files, 4, 0, &EntryMeta::directory("d")).unwrap();
+        let link = EntryMeta {
+            path: String::from("h"),
+            kind: EntryKind::Hardlink,
+            link_target: Some(String::from("a")),
+            size: Some(0),
+            ..EntryMeta::default()
+        };
+        put_file(&mut files, 4, 0, &link).unwrap();
+        let mut index = Vec::new();
+        index.extend(1u32.to_le_bytes());
+        index.extend(3u32.to_le_bytes());
+        index.extend(HEADER.to_le_bytes());
+        index.extend(4u64.to_le_bytes());
+        index.extend(4u64.to_le_bytes());
+        index.push(0);
+        index.extend(0u32.to_le_bytes());
+        index.extend(&files);
+        let parsed = Index::parse(&index, HEADER + 4, &ctx).unwrap();
+        assert_eq!(parsed.files.len(), 3);
+        assert_eq!(parsed.files[0].entry.packed_size, Some(4));
+        assert_eq!(parsed.files[1].entry.packed_size, Some(0));
+        assert!(Index::load(&Source::memory("a.boxit", wrap_at(&index, 4)), &ctx).is_ok());
+
+        let mut bad = wrap(&index);
+        bad[8] = 0;
+        match Index::load(&Source::memory("a.boxit", bad), &ctx) {
+            Err(error) => assert_eq!(error.code, "unsupportedFormat"),
+            Ok(_) => panic!("expected unsupported format"),
+        }
+        let mut bad = wrap(&index);
+        let index_at = HEADER as usize;
+        bad[index_at] ^= 0xFF;
+        assert!(Index::load(&Source::memory("a.boxit", bad), &ctx).is_err());
+
+        let mut tight = OpContext::silent();
+        tight.budget.memory = 1;
+        match Index::load(&Source::memory("a.boxit", wrap(&index)), &tight) {
+            Err(error) => assert_eq!(error.code, "notEnoughMemory"),
+            Ok(_) => panic!("expected notEnoughMemory"),
+        }
+
+        let mut bytes = index.clone();
+        bytes.push(1);
+        assert!(Index::parse(&bytes, HEADER + 4, &ctx).is_err());
+
+        let mut packed = Vec::new();
+        packed.extend(1u32.to_le_bytes());
+        packed.extend(0u32.to_le_bytes());
+        packed.extend(HEADER.to_le_bytes());
+        packed.extend(0u64.to_le_bytes());
+        packed.extend(4u64.to_le_bytes());
+        packed.push(0);
+        packed.extend(0u32.to_le_bytes());
+        assert!(Index::parse(&packed, HEADER + 4, &ctx).is_err());
+
+        let mut wide = Vec::new();
+        wide.extend(1u32.to_le_bytes());
+        wide.extend(0u32.to_le_bytes());
+        wide.extend(HEADER.to_le_bytes());
+        wide.extend(5u64.to_le_bytes());
+        wide.extend(4u64.to_le_bytes());
+        wide.push(0);
+        wide.extend(0u32.to_le_bytes());
+        assert!(Index::parse(&wide, HEADER + 5, &ctx).is_err());
+
+        let mut text = Vec::new();
+        text.extend(0u32.to_le_bytes());
+        text.extend(1u32.to_le_bytes());
+        text.extend(0u64.to_le_bytes());
+        text.extend(0u64.to_le_bytes());
+        text.push(0);
+        text.push(0);
+        text.extend(1u32.to_le_bytes());
+        text.push(0xFF);
+        assert!(Index::parse(&text, HEADER, &ctx).is_err());
+
+        let mut flags = Vec::new();
+        flags.extend(0u32.to_le_bytes());
+        flags.extend(1u32.to_le_bytes());
+        flags.extend(0u64.to_le_bytes());
+        flags.extend(0u64.to_le_bytes());
+        flags.push(1);
+        flags.push(32);
+        flags.extend(1u32.to_le_bytes());
+        flags.push(b'd');
+        assert!(Index::parse(&flags, HEADER, &ctx).is_err());
+
+        let mut nanos = Vec::new();
+        nanos.extend(0u32.to_le_bytes());
+        nanos.extend(1u32.to_le_bytes());
+        nanos.extend(0u64.to_le_bytes());
+        nanos.extend(0u64.to_le_bytes());
+        nanos.push(0);
+        nanos.push(1);
+        nanos.extend(1u32.to_le_bytes());
+        nanos.push(b'a');
+        nanos.extend(1i64.to_le_bytes());
+        nanos.extend(1_000_000_000u32.to_le_bytes());
+        assert!(Index::parse(&nanos, HEADER, &ctx).is_err());
+
+        let mut stored = Vec::new();
+        stored.extend(1u32.to_le_bytes());
+        stored.extend(0u32.to_le_bytes());
+        stored.extend(HEADER.to_le_bytes());
+        stored.extend(3u64.to_le_bytes());
+        stored.extend(4u64.to_le_bytes());
+        stored.push(0);
+        stored.extend(0u32.to_le_bytes());
+        assert!(Index::parse(&stored, HEADER + 3, &ctx).is_err());
+    }
+}

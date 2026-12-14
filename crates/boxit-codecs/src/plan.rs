@@ -265,6 +265,8 @@ mod tests {
             assert!(zstd_level(pair[0]) <= zstd_level(pair[1]));
             assert!(lzma_preset(pair[0]) <= lzma_preset(pair[1]));
         }
+        assert_eq!(zstd_window_log(0), 10);
+        assert_eq!(zstd_window_log(1), 10);
         assert_eq!(zstd_window_log(1 << 20), 20);
         assert_eq!(zstd_window_log((1 << 20) + 1), 21);
         assert_eq!(zstd_window_log(u32::MAX), 30);

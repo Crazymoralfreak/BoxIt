@@ -730,4 +730,187 @@ mod tests {
         let scanned = scan(&Source::memory("a.zip", broken), &ctx).unwrap();
         assert_eq!(scanned.found.len(), 1);
     }
+
+    fn sample() -> Local {
+        Local {
+            offset: 0,
+            version: 20,
+            flags: 0,
+            method: 0,
+            time: 0,
+            date: 0,
+            crc: 0,
+            packed: 1,
+            size: 1,
+            name: b"a".to_vec(),
+            extra: Vec::new(),
+            data: 0,
+            end: 1,
+            wide: false,
+        }
+    }
+
+    #[test]
+    fn a_scan_covers_marks_that_split_sizes_and_a_wide_list() {
+        let ctx = OpContext::silent();
+        let mut split = vec![0u8; SCAN_BLOCK + 64];
+        let header = local(b"edge.txt", b"xyz", 0, 0, &[], None, None);
+        let at = SCAN_BLOCK - 2;
+        split[at..at + header.len()].copy_from_slice(&header);
+        let scanned = scan(&Source::memory("a.zip", split), &ctx).unwrap();
+        assert_eq!(scanned.found.len(), 1);
+        assert_eq!(scanned.found[0].name, b"edge.txt");
+
+        let mut nested = Vec::new();
+        for index in 0..17 {
+            let name = format!("f{index:02}");
+            nested.extend(local(
+                name.as_bytes(),
+                b"",
+                0,
+                FLAG_DESCRIPTOR,
+                &[],
+                Some(0),
+                Some(0),
+            ));
+        }
+        let scanned = scan(&Source::memory("a.zip", nested), &ctx).unwrap();
+        assert!(scanned.found.is_empty());
+        assert_eq!(scanned.lost.len(), 17);
+
+        let mut extra = Vec::new();
+        put_field(&mut extra, EXTRA_ZIP64, &[]);
+        let mut open = local(
+            b"wide.txt",
+            b"hello",
+            0,
+            FLAG_DESCRIPTOR,
+            &extra,
+            Some(0),
+            Some(0),
+        );
+        open.extend(MARK);
+        open.extend(DESCRIPTOR);
+        put32(&mut open, 0);
+        put64(&mut open, 5);
+        put64(&mut open, 5);
+        let scanned = scan(&Source::memory("a.zip", open), &ctx).unwrap();
+        assert_eq!(scanned.found.len(), 1);
+        assert_eq!(scanned.found[0].packed, 5);
+        assert!(scanned.found[0].wide);
+
+        let mut bare = local(
+            b"bare.txt",
+            b"hello",
+            0,
+            FLAG_DESCRIPTOR,
+            &[],
+            Some(0),
+            Some(0),
+        );
+        put32(&mut bare, 0);
+        put32(&mut bare, 5);
+        put32(&mut bare, 5);
+        bare.extend(MARK);
+        bare.extend(CENTRAL);
+        let scanned = scan(&Source::memory("a.zip", bare), &ctx).unwrap();
+        assert_eq!(scanned.found.len(), 1);
+        assert_eq!(scanned.found[0].size, 5);
+
+        let mut closed = local(b"a.txt", b"z", 0, 0, &[], None, None);
+        closed.extend(MARK);
+        closed.extend(DESCRIPTOR);
+        closed.extend([0; 8]);
+        assert_eq!(
+            scan(&Source::memory("a.zip", closed), &ctx)
+                .unwrap()
+                .found
+                .len(),
+            1
+        );
+        assert_eq!(
+            scan(
+                &Source::memory("a.zip", MARK.iter().chain(&CENTRAL).copied().collect()),
+                &ctx
+            )
+            .unwrap()
+            .found
+            .len(),
+            0
+        );
+
+        let mut claimed = Vec::from(MARK);
+        claimed.extend(LOCAL);
+        put16(&mut claimed, 20);
+        put16(&mut claimed, 0);
+        put16(&mut claimed, 0);
+        put16(&mut claimed, 0);
+        put16(&mut claimed, 0);
+        put32(&mut claimed, 0);
+        put32(&mut claimed, 0);
+        put32(&mut claimed, 0);
+        put16(&mut claimed, 4_000);
+        put16(&mut claimed, 0);
+        claimed.extend(b"abcd");
+        assert!(scan(&Source::memory("a.zip", claimed), &ctx)
+            .unwrap()
+            .found
+            .is_empty());
+
+        let mut zip64 = Vec::new();
+        put64(&mut zip64, 9);
+        let mut extra = Vec::new();
+        put_field(&mut extra, EXTRA_ZIP64, &zip64);
+        let size_only = local(
+            b"size.txt",
+            b"abcdefghi",
+            0,
+            0,
+            &extra,
+            Some(9),
+            Some(WIDE32),
+        );
+        let scanned = scan(&Source::memory("a.zip", size_only), &ctx).unwrap();
+        assert_eq!(scanned.found[0].size, 9);
+
+        let mut short = Vec::new();
+        put_field(&mut short, EXTRA_ZIP64, &[1, 2, 3]);
+        let kept = local(b"keep.txt", b"abcd", 0, 0, &short, Some(4), Some(WIDE32));
+        let scanned = scan(&Source::memory("a.zip", kept), &ctx).unwrap();
+        assert_eq!(scanned.found[0].size, u64::from(WIDE32));
+
+        let mut both = Vec::new();
+        put64(&mut both, 4);
+        let mut extra = Vec::new();
+        put_field(&mut extra, EXTRA_ZIP64, &both);
+        let partial = local(
+            b"part.txt",
+            b"abcd",
+            0,
+            0,
+            &extra,
+            Some(WIDE32),
+            Some(WIDE32),
+        );
+        let scanned = scan(&Source::memory("a.zip", partial), &ctx).unwrap();
+        assert!(scanned.found.is_empty());
+        assert_eq!(scanned.lost, [b"part.txt".to_vec()]);
+
+        let mut timed = sample();
+        timed.name = b"dir\\".to_vec();
+        let mut body = vec![0];
+        let mut extra = Vec::new();
+        put_field(&mut extra, EXTRA_UNIX_TIME, &body);
+        body = vec![1];
+        put_field(&mut extra, EXTRA_UNIX_TIME, &body);
+        body = vec![1, 0, 0, 0, 0];
+        put_field(&mut extra, EXTRA_UNIX_TIME, &body);
+        timed.extra = extra;
+        let list = directory(&[timed], 0);
+        assert!(list.windows(4).any(|mark| mark == [b'P', b'K', 1, 2]));
+
+        let many = vec![sample(); usize::from(WIDE16)];
+        let list = directory(&many, 0);
+        assert!(list.windows(4).any(|mark| mark == [b'P', b'K', 6, 6]));
+    }
 }

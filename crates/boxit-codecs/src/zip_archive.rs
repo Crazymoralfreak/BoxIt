@@ -581,6 +581,11 @@ pub(crate) fn entry_options<'k>(
     let mut options = SimpleFileOptions::default()
         .compression_method(method)
         .compression_level(level);
+    // Streaming writes fail past 4 GiB-1 unless ZIP64 is opted in up front;
+    // set_auto_large_file only helps after the entry is finished.
+    if meta.size.is_none_or(|size| size >= 0xFFFF_FFFF) {
+        options = options.large_file(true);
+    }
     if let Some(civil) = meta.modified.and_then(to_local) {
         // The header keeps local time in steps of two seconds, from 1980.
         if let Ok(time) = DateTime::from_date_and_time(

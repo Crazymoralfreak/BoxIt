@@ -224,5 +224,10 @@ mod tests {
         let mut huge = pe(b"noise", Some(600), 0, 0xE0);
         huge[64 + 24 + 0x24..][..4].copy_from_slice(&(256 * 1024u32).to_le_bytes());
         assert!(find(&Source::memory("a.exe", huge)).unwrap().is_none());
+        // A power-of-two alignment in range moves the paste point.
+        let mut aligned = pe(b"PK\x03\x04rest", Some(1024), 0, 0xE0);
+        aligned[64 + 24 + 0x24..][..4].copy_from_slice(&1024u32.to_le_bytes());
+        let found = find(&Source::memory("a.exe", aligned)).unwrap().unwrap();
+        assert_eq!(found.offset, 1024);
     }
 }

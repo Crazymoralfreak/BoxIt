@@ -1204,7 +1204,7 @@ fn group(members: Vec<Member>, limit: u64) -> Vec<Job> {
     for member in members {
         match jobs.last_mut() {
             Some(job) if limit > 0 && job.bytes.saturating_add(member.size) <= limit => {
-                job.bytes += member.size;
+                job.bytes = job.bytes.saturating_add(member.size);
                 job.members.push(member);
             }
             _ => jobs.push(Job {
@@ -1436,7 +1436,14 @@ impl<W: Write + Seek + Send> ArchiveWriter for SevenZCreator<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Cursor, Read};
     use std::sync::mpsc;
+
+    use boxit_core::{
+        ArchiveFormat, ArchiveWriter, Budget, CreateOptions, EntryKind, EntryMeta, Item, Level,
+        Method, Password,
+    };
+    use sevenz_rust2::{Archive, ArchiveEntry, Block, Coder};
 
     use super::*;
 
@@ -1583,5 +1590,303 @@ mod tests {
             .code,
             "accessDenied"
         );
+    }
+
+    struct Once {
+        kind: io::ErrorKind,
+        then: Vec<u8>,
+        sent: bool,
+    }
+
+    impl Read for Once {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if !self.sent {
+                self.sent = true;
+                return Err(self.kind.into());
+            }
+            let count = self.then.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&self.then[..count]);
+            self.then.drain(..count);
+            Ok(count)
+        }
+    }
+
+    fn member(name: &str, size: u64) -> Member {
+        Member {
+            entry: ArchiveEntry::new_file(name),
+            data: Box::new(Vec::new()),
+            size,
+        }
+    }
+
+    #[test]
+    fn plans_entries_and_pipes_cover_the_edges() {
+        let mut options = CreateOptions::new(ArchiveFormat::SevenZ);
+        options.method = Some(Method::Zstd);
+        match Recipe::new(&options) {
+            Err(error) => assert_eq!(error.code, "unsupportedMethod"),
+            Ok(_) => panic!("expected unsupportedMethod"),
+        }
+        options.password = Some(Password::new(""));
+        options.encrypt_names = true;
+        options.method = Some(Method::Store);
+        assert!(SevenZCreator::new(Cursor::new(Vec::new()), &options).is_ok());
+        options.password = Some(Password::new("secret"));
+        let _ = sz_password(options.password.as_ref().unwrap());
+
+        for method in [
+            Method::Store,
+            Method::Deflate,
+            Method::Bzip2,
+            Method::Ppmd,
+            Method::Lzma,
+            Method::Lzma2,
+        ] {
+            options.method = Some(method);
+            options.level = Level::Fast;
+            let recipe = Recipe::new(&options).unwrap();
+            assert!(recipe.dictionary(1) >= 64 * 1024);
+            assert!(recipe.dictionary(u64::MAX) <= 1 << 30);
+            assert!(recipe.memory(4 * 1024) > 0);
+            assert!(recipe.solid_block() >= SOLID_BLOCK_MIN);
+            let budget = Budget {
+                threads: 4,
+                memory: u64::MAX / 4,
+            };
+            let _ = recipe.coder(64 * 1024 * 1024, budget);
+        }
+        options.method = Some(Method::Lzma2);
+        options.level = Level::Ultra;
+        let recipe = Recipe::new(&options).unwrap();
+        assert_eq!(recipe.solid_block(), SOLID_BLOCK_MAX);
+        let lock = Lock::new(&Password::new("secret"));
+        let budget = Budget::with_threads(2);
+        assert_eq!(coders(&recipe, Some(&lock), 1024, budget).len(), 2);
+        assert_eq!(coders(&recipe, None, 1024, budget).len(), 1);
+
+        assert_eq!(sort_key("Dir/File.TXT").0, "txt");
+        assert_eq!(sort_key("noext").0, "");
+        assert_eq!(sort_key(".hidden").0, "");
+        assert_eq!(sort_key("a.b.c").0, "c");
+        let jobs = group(vec![member("a", 3), member("b", 4), member("c", 10)], 8);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].bytes, 7);
+        assert_eq!(group(vec![member("a", 1), member("b", 1)], 0).len(), 2);
+        assert_eq!(
+            group(vec![member("a", u64::MAX), member("b", 1)], u64::MAX - 1).len(),
+            2
+        );
+
+        let mut block = Block::default();
+        assert!(method_name(&block).is_none());
+        assert!(!is_encrypted(&block));
+        assert_eq!(block_memory(&block), MIB);
+        block.coders.push(Coder::default());
+        assert!(method_name(&block).is_some());
+        assert_eq!(block_memory(&block), MIB);
+
+        let mut archive = Archive::default();
+        archive.blocks.push(Block::default());
+        let mut anti = ArchiveEntry::new_file("gone");
+        anti.is_anti_item = true;
+        let dir = ArchiveEntry::new_directory("dir");
+        let mut file = ArchiveEntry::new_file("a\\b");
+        file.has_stream = true;
+        file.size = 4;
+        file.has_crc = true;
+        file.crc = 9;
+        file.has_windows_attributes = true;
+        file.windows_attributes = UNIX_EXTENSION | (MODE_LINK << 16);
+        file.has_last_modified_date = true;
+        let second = ArchiveEntry::new_file("c");
+        archive.files = vec![anti, dir, file, second];
+        archive.stream_map.file_block_index = vec![None, None, Some(0), Some(0)];
+        let entries = describe(&archive);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].meta.path, "a/b");
+        assert_eq!(entries[1].meta.kind, EntryKind::Symlink);
+        assert_eq!(entries[1].packed_size, Some(0));
+        assert!(entries[2].packed_size.is_none());
+        assert!(time(false, NtTime::default()).is_none());
+        assert!(nt_time(None).is_none());
+        assert!(nt_time(Some(boxit_core::Timestamp::from_seconds(1_700_000_000))).is_some());
+
+        let meta = EntryMeta {
+            unix_mode: Some(0o644),
+            modified: Some(boxit_core::Timestamp::from_seconds(1_700_000_000)),
+            created: Some(boxit_core::Timestamp::from_seconds(1_700_000_001)),
+            accessed: Some(boxit_core::Timestamp::from_seconds(1_700_000_002)),
+            windows_attributes: Some(0x20),
+            ..EntryMeta::file("a.txt", 1)
+        };
+        let built = archive_entry(&meta);
+        assert!(built.has_last_modified_date);
+        assert_ne!(built.windows_attributes & UNIX_EXTENSION, 0);
+        let link = archive_entry(&EntryMeta::symlink("s", "a.txt"));
+        assert_eq!(link.windows_attributes >> 16 & MODE_TYPE, MODE_LINK);
+        let hard = EntryMeta {
+            path: String::from("h"),
+            kind: EntryKind::Hardlink,
+            link_target: Some(String::from("a.txt")),
+            ..EntryMeta::default()
+        };
+        assert_eq!(archive_entry(&hard).windows_attributes & UNIX_EXTENSION, 0);
+        assert!(archive_entry(&EntryMeta::directory("d")).is_directory);
+
+        let ctx = OpContext::silent();
+        let bytes = b"hello".to_vec();
+        let mut lazy = Lazy {
+            source: &bytes,
+            ctx: &ctx,
+            reader: None,
+            done: false,
+        };
+        let mut buf = [0u8; 2];
+        assert_eq!(lazy.read(&mut buf).unwrap(), 2);
+        let mut rest = Vec::new();
+        lazy.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"llo");
+        assert_eq!(lazy.read(&mut buf).unwrap(), 0);
+        let stopped = OpContext::silent();
+        stopped.control.cancel();
+        let mut lazy = Lazy {
+            source: &bytes,
+            ctx: &stopped,
+            reader: None,
+            done: false,
+        };
+        assert!(lazy.read(&mut buf).is_err());
+        let mut raw = &b"ab"[..];
+        let mut checked = Checked {
+            data: &mut raw,
+            ctx: &ctx,
+        };
+        assert_eq!(checked.read(&mut buf).unwrap(), 2);
+        let mut checked = Checked {
+            data: &mut raw,
+            ctx: &stopped,
+        };
+        assert!(checked.read(&mut buf).is_err());
+
+        assert!(drain(&mut io::empty(), &ctx).is_ok());
+        let stopped_drain = drain(&mut &b"abc"[..], &stopped).unwrap_err();
+        assert!(stopped_drain.error.is_cancelled());
+        assert!(!stopped_drain.data);
+        let failed = drain(
+            &mut Once {
+                kind: io::ErrorKind::InvalidData,
+                then: Vec::new(),
+                sent: false,
+            },
+            &ctx,
+        )
+        .unwrap_err();
+        assert_eq!(failed.error.code, "damaged");
+        assert!(failed.data);
+        assert!(drain(
+            &mut Once {
+                kind: io::ErrorKind::Interrupted,
+                then: b"z".to_vec(),
+                sent: false,
+            },
+            &ctx,
+        )
+        .is_ok());
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        pipe(&mut &b"hi"[..], &tx, &ctx).unwrap();
+        drop(tx);
+        let mut piped = Piped::new(&rx);
+        assert_eq!(piped.read(&mut []).unwrap(), 0);
+        assert_eq!(piped.read(&mut buf[..1]).unwrap(), 1);
+        let mut rest = Vec::new();
+        piped.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"i");
+        let (tx, rx) = mpsc::sync_channel::<Piece>(1);
+        drop(rx);
+        assert_eq!(
+            pipe(&mut &b"hi"[..], &tx, &ctx).unwrap_err().code,
+            "internal"
+        );
+        let wide = vec![9u8; PIPE_BLOCK + 3];
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut slice = wide.as_slice();
+        pipe(&mut slice, &tx, &ctx).unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        while let Ok(piece) = rx.recv() {
+            if let Piece::Data(bytes) = piece {
+                out.extend(bytes);
+            }
+        }
+        assert_eq!(out, wide);
+
+        assert_eq!(
+            write_error(SzError::MaybeBadPassword(io::ErrorKind::InvalidData.into())).code,
+            "damaged"
+        );
+        assert_eq!(
+            copy_error(SzError::Io(
+                io::ErrorKind::UnexpectedEof.into(),
+                std::borrow::Cow::Borrowed("")
+            ))
+            .code,
+            "truncated"
+        );
+
+        options.method = Some(Method::Store);
+        options.level = Level::Store;
+        options.solid = false;
+        options.encrypt_names = true;
+        let mut creator = SevenZCreator::new(Cursor::new(Vec::new()), &options).unwrap();
+        creator
+            .add(&EntryMeta::directory("d"), &mut io::empty(), &ctx)
+            .unwrap();
+        creator
+            .add(&EntryMeta::file("empty", 0), &mut io::empty(), &ctx)
+            .unwrap();
+        creator
+            .add(&EntryMeta::symlink("s", "empty"), &mut io::empty(), &ctx)
+            .unwrap();
+        creator
+            .add(&EntryMeta::file("a", 2), &mut &b"hi"[..], &ctx)
+            .unwrap();
+        assert_eq!(
+            creator.add(&hard, &mut io::empty(), &ctx).unwrap_err().code,
+            "hardlinkUnsupported"
+        );
+        let unknown = EntryMeta {
+            size: None,
+            ..EntryMeta::file("u", 1)
+        };
+        assert_eq!(
+            creator
+                .member(Item::new(unknown, b"xyz".to_vec()))
+                .unwrap()
+                .unwrap()
+                .size,
+            u64::MAX
+        );
+        assert!(creator
+            .member(Item::new(
+                EntryMeta {
+                    path: String::from("h2"),
+                    kind: EntryKind::Hardlink,
+                    link_target: Some(String::from("a")),
+                    ..EntryMeta::default()
+                },
+                Vec::<u8>::new(),
+            ))
+            .is_err());
+        creator
+            .add_all(
+                vec![
+                    Item::new(EntryMeta::file("b", 1), b"b".to_vec()),
+                    Item::new(EntryMeta::directory("e"), Vec::<u8>::new()),
+                ],
+                &ctx,
+            )
+            .unwrap();
+        ArchiveWriter::finish(Box::new(creator)).unwrap();
     }
 }

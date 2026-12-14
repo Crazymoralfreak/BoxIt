@@ -529,6 +529,14 @@ mod tests {
         assert!(
             unpack(Stream::Lz4, &legacy).is_err() || unpack(Stream::Lz4, &legacy).unwrap() != b"z"
         );
+        let packed = pack(Stream::Lz4, b"hello", &settings(Level::Fast, 1));
+        let mut bytes = super::decoder(Stream::Lz4, packed.as_slice(), u64::MAX).unwrap();
+        let mut byte = [0u8; 1];
+        let mut out = Vec::new();
+        while bytes.read(&mut byte).unwrap() == 1 {
+            out.push(byte[0]);
+        }
+        assert_eq!(out, b"hello");
     }
 
     proptest! {

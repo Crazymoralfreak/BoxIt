@@ -392,3 +392,104 @@ impl ArchiveReader for Reader {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxit_core::{ArchiveFormat, CreateOptions, EntryMeta, Method, OpContext};
+    use std::io::Cursor;
+
+    #[test]
+    fn writer_refuses_unsupported_methods_and_options() {
+        let budget = Budget {
+            threads: 1,
+            memory: 64 << 20,
+        };
+        let mut options = CreateOptions::new(ArchiveFormat::BoxIt);
+        options.method = Some(Method::Zstd);
+        assert!(Writer::new(Cursor::new(Vec::new()), &options, budget).is_err());
+
+        options.method = Some(Method::Hybrid);
+        options.comment = Some(String::from("note"));
+        match Writer::new(Cursor::new(Vec::new()), &options, budget) {
+            Err(error) => assert_eq!(error.code, "cannotCreate"),
+            Ok(_) => panic!("expected cannotCreate"),
+        }
+
+        options.comment = None;
+        options.encrypt_names = true;
+        match Writer::new(Cursor::new(Vec::new()), &options, budget) {
+            Err(error) => assert_eq!(error.code, "cannotCreate"),
+            Ok(_) => panic!("expected cannotCreate"),
+        }
+
+        options.encrypt_names = false;
+        let mut writer = Writer::new(Cursor::new(Vec::new()), &options, budget).unwrap();
+        let ctx = OpContext::silent();
+        let mut data = Cursor::new(b"abc");
+        let mut meta = EntryMeta::file("a.txt", 2);
+        match writer.add(&meta, &mut data, &ctx) {
+            Err(error) => assert_eq!(error.code, "damagedEntry"),
+            Ok(()) => panic!("expected damagedEntry"),
+        }
+        meta = EntryMeta::file("a.txt", 3);
+        data = Cursor::new(b"abc");
+        writer.add(&meta, &mut data, &ctx).unwrap();
+        Box::new(writer).finish().unwrap();
+    }
+
+    #[test]
+    fn writer_accepts_store_without_the_pattern_codec() {
+        let budget = Budget {
+            threads: 2,
+            memory: 64 << 20,
+        };
+        let mut options = CreateOptions::new(ArchiveFormat::BoxIt);
+        options.method = Some(Method::Store);
+        let mut writer = Writer::new(Cursor::new(Vec::new()), &options, budget).unwrap();
+        let ctx = OpContext::silent();
+        let mut data = Cursor::new(b"payload");
+        writer
+            .add(&EntryMeta::file("a.txt", 7), &mut data, &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::directory("dir"), &mut Cursor::new([]), &ctx)
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+    }
+
+    #[test]
+    fn workers_follow_the_budget_and_a_cancelled_add_stops() {
+        let tiny = Budget {
+            threads: 2,
+            memory: 1,
+        };
+        match Workers::new(tiny) {
+            Err(error) => assert_eq!(error.code, "notEnoughMemory"),
+            Ok(_) => panic!("expected notEnoughMemory"),
+        }
+        let budget = Budget {
+            threads: 2,
+            memory: 64 << 20,
+        };
+        let mut workers = Workers::new(budget).unwrap();
+        assert_eq!(
+            workers
+                .map(vec![1, 2], |value| Ok::<_, Error>(value + 1))
+                .unwrap(),
+            vec![2, 3]
+        );
+        assert!(workers
+            .map(Vec::<u8>::new(), |_| Ok::<_, Error>(0))
+            .unwrap()
+            .is_empty());
+        let options = CreateOptions::new(ArchiveFormat::BoxIt);
+        let mut writer = Writer::new(Cursor::new(Vec::new()), &options, budget).unwrap();
+        let ctx = OpContext::silent();
+        ctx.control.cancel();
+        assert!(writer
+            .add(&EntryMeta::file("a", 1), &mut &b"z"[..], &ctx)
+            .unwrap_err()
+            .is_cancelled());
+    }
+}

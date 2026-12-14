@@ -11,6 +11,7 @@ import { FilesPane } from "./browser/FilesPane";
 import { Icon, type IconName } from "./components/Icon";
 import { baseName } from "./format";
 import { I18nProvider, useT } from "./i18n";
+import Compact from "./jobs/Compact";
 import { isFinished, needsReview, progressOf, withJob } from "./jobs/state";
 import { Welcome } from "./pages/Welcome";
 import type {
@@ -32,15 +33,15 @@ import type {
 const PreviewPane = lazy(() => import("./preview/PreviewPane"));
 const JobsPanel = lazy(() => import("./jobs/JobsPanel"));
 const ProgressDialog = lazy(() => import("./jobs/ProgressDialog"));
-const Compact = lazy(() => import("./jobs/Compact"));
-const windowLabel = getCurrentWebview().label;
-const compact = windowLabel.startsWith("operation-");
 const QuestionDialog = lazy(() => import("./jobs/QuestionDialog"));
 const ExtractDialog = lazy(() => import("./dialogs/ExtractDialog"));
 const CreateDialog = lazy(() => import("./dialogs/CreateDialog"));
 const RepairDialog = lazy(() => import("./dialogs/RepairDialog"));
 const SettingsDialog = lazy(() => import("./dialogs/SettingsDialog"));
 const PasswordDialog = lazy(() => import("./dialogs/PasswordDialog"));
+
+const windowLabel = getCurrentWebview().label;
+const compact = windowLabel.startsWith("operation-");
 
 /** How long a message about a failure stays, in milliseconds. */
 const TOAST_TIME = 8000;
@@ -912,7 +913,9 @@ export default function App() {
 
   const ready = boot !== null || failure !== null;
   useEffect(() => {
-    if (ready && (!compact || failure)) {
+    // Compact Explorer windows must appear as soon as boot data is ready,
+    // not only after ProgressDialog mounts on a later tick.
+    if (ready) {
       showWindowAfterPaint();
     }
   }, [ready, failure]);
@@ -950,9 +953,7 @@ export default function App() {
   return (
     <I18nProvider language={language}>
       {compact ? (
-        <Suspense fallback={null}>
-          <Compact label={windowLabel} formats={boot.formats} choices={boot.settings.create} cores={boot.info.cores} />
-        </Suspense>
+        <Compact label={windowLabel} formats={boot.formats} choices={boot.settings.create} cores={boot.info.cores} />
       ) : (
         <Shell boot={boot} problem={problem} onSettings={changeSettings} onRecent={refreshSettings} />
       )}

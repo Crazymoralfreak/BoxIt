@@ -78,6 +78,19 @@ fn the_offered_name_keeps_the_extension() {
         beside(Path::new("notes")),
         PathBuf::from("notes.repaired.zip")
     );
+    assert_eq!(
+        beside(Path::new(".zip")),
+        PathBuf::from("archive.repaired.zip")
+    );
+    assert_eq!(
+        beside(Path::new("odd. .7z")),
+        PathBuf::from("odd.repaired.7z")
+    );
+    assert_eq!(
+        beside(Path::new("plain")),
+        PathBuf::from("plain.repaired.zip")
+    );
+    assert_eq!(beside(Path::new("")), PathBuf::from("archive.repaired.zip"));
 }
 
 #[test]

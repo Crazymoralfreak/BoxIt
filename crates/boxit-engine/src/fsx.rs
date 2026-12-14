@@ -497,4 +497,47 @@ mod tests {
         assert_ne!(unique_suffix(), unique_suffix());
         assert_eq!(unique_suffix().len(), 8);
     }
+
+    #[test]
+    fn same_path_compares_without_regard_to_case_on_windows() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = long(folder.path()).unwrap();
+        assert!(same_path(&path, &path));
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(path.to_string_lossy().to_uppercase());
+            assert!(same_path(&path, &upper));
+        }
+        assert!(!same_path(&path, &path.join("other")));
+    }
+
+    #[test]
+    fn an_empty_mark_and_a_folder_without_a_time_are_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file.txt");
+        fs::write(&path, b"x").unwrap();
+        copy_mark(&path, &[]);
+        assert!(mark_of(&path).is_empty() || cfg!(not(windows)));
+        let meta = EntryMeta::directory("sub");
+        let sub = folder.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        set_folder_times(&sub, &meta).unwrap();
+        set_file_times(
+            &fs::File::open(&path).unwrap(),
+            &EntryMeta::file("file.txt", 1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_read_only_file_can_still_be_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ro.txt");
+        fs::write(&path, b"x").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        remove_any(&path).unwrap();
+        assert_eq!(existing(&path), Existing::Nothing);
+    }
 }

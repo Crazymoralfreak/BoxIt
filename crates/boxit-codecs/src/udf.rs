@@ -741,5 +741,38 @@ mod tests {
             ])
         );
         assert_eq!(part(&pieces, 100, 1), None);
+        // Skipping a whole hole then taking from the next run.
+        assert_eq!(
+            part(&pieces, 10, 25),
+            Some(vec![
+                Extent::hole(20),
+                Extent {
+                    offset: 200,
+                    length: 5
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn udf_kinds_and_name_flags_are_recognized_constants() {
+        assert_eq!(KIND_FOLDER, 4);
+        assert_eq!(KIND_FILE, 5);
+        assert_eq!(KIND_LINK, 12);
+        assert_eq!(KIND_REAL_TIME, 249);
+        assert_eq!(NAME_DELETED, 0x04);
+        assert_eq!(NAME_PARENT, 0x08);
+        assert_eq!(NAME_HEAD, 38);
+        assert_eq!(ANCHOR, 256);
+        assert_eq!(BLOCKS, [2048, 512, 4096, 1024]);
+        assert!(tagged(&tag(TAG_FILE), TAG_FILE));
+        assert!(tagged(&tag(TAG_EXTENDED_FILE), TAG_EXTENDED_FILE));
+        assert!(tagged(&tag(TAG_NAME), TAG_NAME));
+        assert!(tagged(&tag(TAG_FILE_SET), TAG_FILE_SET));
+        assert!(tagged(&tag(TAG_PARTITION), TAG_PARTITION));
+        assert!(tagged(&tag(TAG_LOGICAL_VOLUME), TAG_LOGICAL_VOLUME));
+        assert!(tagged(&tag(TAG_POINTER), TAG_POINTER));
+        assert!(tagged(&tag(TAG_TERMINATOR), TAG_TERMINATOR));
+        assert!(tagged(&tag(TAG_MORE_EXTENTS), TAG_MORE_EXTENTS));
     }
 }

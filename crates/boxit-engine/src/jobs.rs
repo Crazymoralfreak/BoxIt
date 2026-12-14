@@ -1312,85 +1312,38 @@ mod tests {
     }
 
     #[test]
-    fn finalizing_resets_progress_for_a_repack_and_conflict_choices_map() {
+    fn each_conflict_choice_maps_and_finalizing_resets_counters() {
         let jobs = Jobs::new();
-        let id = jobs.spawn(JobKind::Update, "a.zip", None, |ticket| {
-            let ctx = ticket.context(Budget::with_threads(1));
-            ctx.progress.total(Some(10), Some(1));
-            ctx.progress.advance(10);
-            ctx.progress.finalizing(1);
-            ctx.progress.total(Some(20), Some(2));
-            let conflict = Conflict {
-                path: String::from("a.txt"),
-                existing_size: 1,
-                existing_modified: None,
-                entry: EntryMeta::file("a.txt", 2),
-            };
-            let skip = ctx.interaction.conflict(&conflict);
-            let overwrite = ctx.interaction.conflict(&conflict);
-            let rename = ctx.interaction.conflict(&conflict);
-            let cancel = ctx.interaction.conflict(&conflict);
-            Ok(json!({
-                "skip": format!("{skip:?}"),
-                "overwrite": format!("{overwrite:?}"),
-                "rename": format!("{rename:?}"),
-                "cancel": format!("{cancel:?}"),
-            }))
-        });
-        let answer = |choice, all| {
-            let asked = question(&jobs, id);
-            let Question::Conflict { id: qid, .. } = asked else {
-                panic!("{asked:?}");
-            };
-            assert!(jobs.answer(id, qid, Reply::Conflict { choice, all }));
-        };
-        answer(ConflictChoice::Skip, false);
-        answer(ConflictChoice::Overwrite, false);
-        answer(ConflictChoice::Rename, false);
-        answer(ConflictChoice::Cancel, false);
-        let info = jobs.wait(id).unwrap();
-        assert_eq!(info.state, JobState::Done);
-        assert_eq!(
-            info.result,
-            Some(json!({
-                "skip": "Skip",
-                "overwrite": "Overwrite",
-                "rename": "Rename",
-                "cancel": "Cancel",
-            }))
-        );
-    }
-
-    #[test]
-    fn skip_all_and_overwrite_all_answers_are_honoured() {
-        let jobs = Jobs::new();
-        let id = jobs.spawn(JobKind::Extract, "a.zip", None, |ticket| {
-            let ctx = ticket.context(Budget::with_threads(1));
-            let conflict = Conflict {
-                path: String::from("a.txt"),
-                existing_size: 1,
-                existing_modified: None,
-                entry: EntryMeta::file("a.txt", 2),
-            };
-            Ok(json!({
-                "skip": format!("{:?}", ctx.interaction.conflict(&conflict)),
-                "overwrite": format!("{:?}", ctx.interaction.conflict(&conflict)),
-            }))
-        });
-        for (choice, all) in [
-            (ConflictChoice::Skip, true),
-            (ConflictChoice::Overwrite, true),
+        for (choice, all, expected) in [
+            (ConflictChoice::Skip, false, "Skip"),
+            (ConflictChoice::Skip, true, "SkipAll"),
+            (ConflictChoice::Overwrite, false, "Overwrite"),
+            (ConflictChoice::Overwrite, true, "OverwriteAll"),
+            (ConflictChoice::Rename, false, "Rename"),
+            (ConflictChoice::Cancel, false, "Cancel"),
         ] {
+            let id = jobs.spawn(JobKind::Extract, "a.zip", None, move |ticket| {
+                let ctx = ticket.context(Budget::with_threads(1));
+                ctx.progress.total(Some(4), Some(1));
+                ctx.progress.advance(4);
+                ctx.progress.finalizing(1);
+                ctx.progress.total(Some(8), Some(2));
+                let conflict = Conflict {
+                    path: String::from("a.txt"),
+                    existing_size: 1,
+                    existing_modified: None,
+                    entry: EntryMeta::file("a.txt", 2),
+                };
+                Ok(json!(format!("{:?}", ctx.interaction.conflict(&conflict))))
+            });
             let asked = question(&jobs, id);
             let Question::Conflict { id: qid, .. } = asked else {
                 panic!("{asked:?}");
             };
             assert!(jobs.answer(id, qid, Reply::Conflict { choice, all }));
+            let info = jobs.wait(id).unwrap();
+            assert_eq!(info.state, JobState::Done, "{expected}");
+            assert_eq!(info.result, Some(json!(expected)));
         }
-        let info = jobs.wait(id).unwrap();
-        assert_eq!(
-            info.result,
-            Some(json!({ "skip": "SkipAll", "overwrite": "OverwriteAll" }))
-        );
     }
 }

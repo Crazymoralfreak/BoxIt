@@ -811,3 +811,123 @@ fn create_reports_volumes_in_human_form() {
         EXIT_OK
     );
 }
+
+#[test]
+fn extract_names_many_left_out_entries_for_people() {
+    let root = TempDir::new().unwrap();
+    let project = root.path().join("many");
+    fs::create_dir_all(&project).unwrap();
+    for number in 0..30 {
+        fs::write(project.join(format!("f{number}.txt")), format!("{number}")).unwrap();
+    }
+    let archive = root.path().join("many.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&archive),
+            text_of(&project),
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let out = root.path().join("out");
+    assert_eq!(
+        boxit(&["extract", text_of(&archive), "-o", text_of(&out)]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "extract",
+                text_of(&archive),
+                "-o",
+                text_of(&out),
+                "--conflicts",
+                "skip"
+            ]
+        ),
+        EXIT_PARTIAL
+    );
+}
+
+#[test]
+fn update_refuses_formats_that_cannot_change_and_can_add() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let hybrid = root.path().join("notes.boxit");
+    assert_eq!(boxit(&["create", text_of(&hybrid), &project]), EXIT_OK);
+    assert_eq!(
+        boxit(&["update", text_of(&hybrid), "--delete", "project/readme.txt"]),
+        EXIT_FAILED
+    );
+
+    let zip = root.path().join("notes.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&zip), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    let extra = root.path().join("extra.txt");
+    fs::write(&extra, b"more").unwrap();
+    assert_eq!(
+        typed("en", &["update", text_of(&zip), "--add", text_of(&extra)]),
+        EXIT_OK
+    );
+    assert_eq!(boxit(&["find", text_of(&zip), "extra.txt"]), EXIT_OK);
+}
+
+#[test]
+fn convert_takes_the_format_from_the_destination_name() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let zip = root.path().join("a.zip");
+    let seven = root.path().join("b.7z");
+    assert_eq!(
+        boxit(&["create", text_of(&zip), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed(
+            "en",
+            &[
+                "convert",
+                text_of(&zip),
+                text_of(&seven),
+                "--level",
+                "store"
+            ]
+        ),
+        EXIT_OK
+    );
+    assert!(seven.is_file());
+}
+
+#[test]
+fn test_and_extract_take_selected_paths() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("pick.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&archive), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    assert_eq!(typed("en", &["list", text_of(&archive)]), EXIT_OK);
+    assert_eq!(
+        boxit(&["test", text_of(&archive), "project/readme.txt", "--sums"]),
+        EXIT_OK
+    );
+    assert_eq!(
+        typed(
+            "ru",
+            &[
+                "extract",
+                text_of(&archive),
+                "project/readme.txt",
+                "-o",
+                text_of(&root.path().join("one"))
+            ]
+        ),
+        EXIT_OK
+    );
+}

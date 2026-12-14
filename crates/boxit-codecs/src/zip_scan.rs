@@ -688,5 +688,46 @@ mod tests {
                 .len(),
             0
         );
+
+        // Packed size overflows when added to the data offset.
+        let overflow = local(b"big.txt", b"x", 0, 0, &[], Some(u32::MAX), Some(1));
+        assert_eq!(
+            scan(&Source::memory("a.zip", overflow), &ctx)
+                .unwrap()
+                .found
+                .len(),
+            0
+        );
+
+        // ZIP64 field that only widens the packed size.
+        let mut zip64 = Vec::new();
+        put64(&mut zip64, 7);
+        let mut extra = Vec::new();
+        put_field(&mut extra, EXTRA_ZIP64, &zip64);
+        let packed_only = local(b"pack.txt", b"abcdefg", 0, 0, &extra, Some(WIDE32), Some(7));
+        let scanned = scan(&Source::memory("a.zip", packed_only), &ctx).unwrap();
+        assert_eq!(scanned.found.len(), 1);
+        assert_eq!(scanned.found[0].packed, 7);
+
+        // A header whose fixed fields do not fit.
+        let mut tiny = Vec::from(MARK);
+        tiny.extend(LOCAL);
+        tiny.extend([0u8; 10]);
+        assert_eq!(
+            scan(&Source::memory("a.zip", tiny), &ctx)
+                .unwrap()
+                .found
+                .len(),
+            0
+        );
+
+        // Extra that claims more bytes than remain.
+        let mut truncated_extra = Vec::new();
+        put16(&mut truncated_extra, EXTRA_ZIP64);
+        put16(&mut truncated_extra, 16);
+        truncated_extra.extend([1, 2, 3]);
+        let broken = local(b"x.txt", b"y", 0, 0, &truncated_extra, None, None);
+        let scanned = scan(&Source::memory("a.zip", broken), &ctx).unwrap();
+        assert_eq!(scanned.found.len(), 1);
     }
 }

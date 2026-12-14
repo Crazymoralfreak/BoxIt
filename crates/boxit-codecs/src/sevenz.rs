@@ -1544,4 +1544,44 @@ mod tests {
             "internal"
         );
     }
+
+    #[test]
+    fn method_names_and_io_errors_keep_their_meaning() {
+        assert_eq!(
+            coder_name(EncoderMethod::ID_LZMA).as_deref(),
+            Some(Method::Lzma.name())
+        );
+        assert_eq!(
+            coder_name(EncoderMethod::ID_LZMA2).as_deref(),
+            Some(Method::Lzma2.name())
+        );
+        assert_eq!(
+            coder_name(EncoderMethod::ID_PPMD).as_deref(),
+            Some(Method::Ppmd.name())
+        );
+        assert_eq!(
+            coder_name(EncoderMethod::ID_BZIP2).as_deref(),
+            Some(Method::Bzip2.name())
+        );
+        assert_eq!(
+            convert(SzError::FileOpen(
+                io::ErrorKind::PermissionDenied.into(),
+                String::from("x")
+            ))
+            .code,
+            "accessDenied"
+        );
+        assert_eq!(
+            convert(SzError::MaybeBadPassword(io::ErrorKind::InvalidData.into())).code,
+            "damaged"
+        );
+        assert_eq!(
+            write_error(SzError::FileOpen(
+                io::ErrorKind::PermissionDenied.into(),
+                String::new()
+            ))
+            .code,
+            "accessDenied"
+        );
+    }
 }

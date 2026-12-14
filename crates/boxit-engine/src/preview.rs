@@ -18,8 +18,14 @@ const MIB: u64 = 1024 * 1024;
 
 /// The largest picture and the largest document that are read into memory
 /// for a look.
+#[cfg(not(test))]
 const IMAGE_LIMIT: u64 = 64 * MIB;
+#[cfg(not(test))]
 const PDF_LIMIT: u64 = 128 * MIB;
+#[cfg(test)]
+const IMAGE_LIMIT: u64 = 32;
+#[cfg(test)]
+const PDF_LIMIT: u64 = 32;
 
 /// How much of a text is shown: enough to tell what the file is.
 const TEXT_LIMIT: u64 = MIB / 2;
@@ -428,5 +434,55 @@ mod tests {
         assert_eq!(decode_text(cut, true, None), "ден");
         // The same bytes as a whole file are not UTF-8 at all.
         assert_ne!(decode_text(cut, false, None), "ден");
+    }
+
+    #[test]
+    fn a_picture_that_is_too_large_is_refused_without_reading_it() {
+        let root = TempDir::new().unwrap();
+        let oversized = "x".repeat((IMAGE_LIMIT as usize) + 1);
+        plant(
+            &root.path().join("stuff"),
+            &[("big.png", &oversized), ("big.pdf", &oversized)],
+        );
+        let archive = root.path().join("a.zip");
+        let request = CreateRequest {
+            sources: vec![root.path().join("stuff")],
+            destination: archive.clone(),
+            options: CreateOptions {
+                level: Level::Store,
+                ..CreateOptions::new(ArchiveFormat::Zip)
+            },
+            overwrite: false,
+            layout: Layout::Whole,
+        };
+        create(&request, &OpContext::silent()).unwrap();
+
+        let sessions = Sessions::new();
+        let session = sessions
+            .open(&archive, None, NameEncoding::Auto, &OpContext::silent())
+            .unwrap();
+        let stuff = session.index.order(ROOT, Sort::default())[0];
+        let node = |wanted: &str| {
+            session
+                .index
+                .order(stuff, Sort::default())
+                .into_iter()
+                .find(|id| session.index.name(*id) == Some(wanted))
+                .unwrap()
+        };
+        assert_eq!(
+            probe(&session, node("big.png")).unwrap_err().code,
+            "previewTooLarge"
+        );
+        assert_eq!(
+            probe(&session, node("big.pdf")).unwrap_err().code,
+            "previewTooLarge"
+        );
+        assert_eq!(
+            read(&session, node("big.png"), &OpContext::silent())
+                .unwrap_err()
+                .code,
+            "previewTooLarge"
+        );
     }
 }

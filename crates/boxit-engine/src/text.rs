@@ -349,4 +349,16 @@ mod tests {
         assert!(message.contains("C:\\x"), "{message}");
         assert!(message.contains("os error 5"), "{message}");
     }
+
+    #[test]
+    fn a_missing_key_is_shown_as_itself() {
+        assert_eq!(
+            text("en", "cli.noSuchPhrase", &[("x", "1")]),
+            "cli.noSuchPhrase"
+        );
+        assert_eq!(fill("a {name} b", &[("name", "ok")]), "a ok b");
+        assert_eq!(placeholders("no braces"), BTreeSet::new());
+        assert_eq!(placeholders("{unterminated"), BTreeSet::new());
+        assert_eq!(placeholders("{bad-name}"), BTreeSet::new());
+    }
 }

@@ -833,3 +833,92 @@ fn the_report_lists_the_first_left_out_entries_and_counts_them_all() {
     assert_eq!(outcome.skipped.len(), SKIPPED_LISTED);
     assert_eq!(outcome.skipped_total, SKIPPED_LISTED as u64 + 20);
 }
+
+#[test]
+fn folders_keep_their_times_after_extraction() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .entry(
+            EntryMeta {
+                modified: Some(Timestamp::from_seconds(1_500_000_000)),
+                ..EntryMeta::directory("timed")
+            },
+            b"",
+        )
+        .file("timed/inside.txt", b"x");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert_eq!(outcome.folders, 1);
+    let modified = fs::metadata(destination.join("timed"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(crate::fsx::timestamp(modified).seconds, 1_500_000_000);
+}
+
+#[test]
+fn a_large_declared_size_is_reserved_then_trimmed() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let data = vec![9u8; 64];
+    let mut archive =
+        MemoryArchive::new().entry(EntryMeta::file("reserved.bin", 2 * 1024 * 1024), &data);
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert_eq!(outcome.bytes, 64);
+    assert_eq!(
+        fs::metadata(destination.join("reserved.bin"))
+            .unwrap()
+            .len(),
+        64
+    );
+}
+
+#[test]
+fn read_only_files_and_symlink_folder_hints_are_applied() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .entry(
+            EntryMeta {
+                windows_attributes: Some(1), // FILE_ATTRIBUTE_READONLY
+                ..EntryMeta::file("locked.txt", 4)
+            },
+            b"lock",
+        )
+        .folder("dir")
+        .entry(
+            EntryMeta {
+                windows_attributes: Some(0x10),
+                ..EntryMeta::symlink("to-dir", "dir")
+            },
+            b"",
+        )
+        .symlink("trailing", "dir/");
+    let mut request = request(&destination);
+    request.options.symlinks = SymlinkPolicy::Extract;
+    let outcome = extract(&mut archive, &request, &OpContext::silent()).unwrap();
+    assert!(fs::metadata(destination.join("locked.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+    assert!(outcome.links + outcome.skipped_total >= 1);
+}
+
+#[test]
+fn a_hard_link_falls_back_when_the_source_is_a_directory_entry_replaced() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = |path: &str, target: &str| EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(target.to_owned()),
+        ..EntryMeta::file(path, 0)
+    };
+    // The later hard link points at a file that was also listed as a link.
+    let mut archive = MemoryArchive::new()
+        .file("real.txt", b"body")
+        .entry(hardlink("alias.txt", "real.txt"), b"")
+        .entry(hardlink("again.txt", "alias.txt"), b"");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert!(outcome.files >= 2);
+    assert!(tree(&destination).contains_key("real.txt"));
+}

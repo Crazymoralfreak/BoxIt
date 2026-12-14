@@ -804,6 +804,25 @@ fn a_file_is_not_a_destination() {
 }
 
 #[test]
+fn a_nested_file_cannot_use_an_earlier_file_as_a_folder() {
+    let root = TempDir::new().unwrap();
+    let mut archive = MemoryArchive::new()
+        .file("clash", b"file-first")
+        .file("clash/nested.txt", b"blocked");
+    let outcome = run(
+        &mut archive,
+        &with_conflicts(&root.path().join("out"), ConflictPolicy::Overwrite),
+    )
+    .unwrap();
+    assert_eq!(outcome.skipped_total, 1);
+    assert_eq!(outcome.skipped[0].reason.code, "nameClash");
+    assert_eq!(
+        fs::read(root.path().join("out").join("clash")).unwrap(),
+        b"file-first"
+    );
+}
+
+#[test]
 fn the_report_lists_the_first_left_out_entries_and_counts_them_all() {
     let root = TempDir::new().unwrap();
     let mut archive = MemoryArchive::new();

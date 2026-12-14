@@ -6,7 +6,7 @@ use boxit_codecs::corpus::Set;
 use boxit_codecs::names::{NameEncoding, NAME_ENCODINGS};
 use boxit_codecs::{volumes, OpenOptions};
 use boxit_core::options::{MAX_DICTIONARY, MIN_DICTIONARY};
-use boxit_core::{ArchiveFormat, ConflictPolicy, Level, Method, Password, SymlinkPolicy};
+use boxit_core::{ArchiveFormat, ConflictPolicy, Error, Level, Method, Password, SymlinkPolicy};
 use boxit_engine::archive::open_options;
 use boxit_engine::passwords::{self, LONGEST, SHORTEST};
 use clap::{Args, ValueEnum};
@@ -81,6 +81,17 @@ pub enum LevelArg {
 }
 
 impl LevelArg {
+    /// With no explicit choice, use the engine default. Even `--level normal`
+    /// would imply that the hybrid encoder offers a compression level.
+    pub(crate) fn for_format(level: Option<Self>, format: ArchiveFormat) -> Result<Level, Error> {
+        if format == ArchiveFormat::BoxIt && level.is_some() {
+            return Err(Error::new("unsupportedOption")
+                .with("format", format.id())
+                .with("option", "--level"));
+        }
+        Ok(level.map_or_else(Level::default, Self::level))
+    }
+
     pub(crate) fn level(self) -> Level {
         match self {
             Self::Store => Level::Store,
@@ -291,13 +302,15 @@ pub struct CreateArgs {
     /// Files and folders to store
     #[arg(required = true)]
     pub sources: Vec<PathBuf>,
-    /// Format: zip, 7z, tar, tar.gz, tar.bz2, tar.xz, tar.zst, tar.lz4, gz,
-    /// bz2, xz, zst, lz4; told by the name of the archive by default
+    /// Format: zip, 7z, boxit, tar, tar.gz, tar.bz2, tar.xz, tar.zst, tar.lz4,
+    /// gz, bz2, xz, zst, lz4; inferred from the file name by default.
+    /// Experimental .boxit selects compression automatically and requires a
+    /// version of BoxIt that supports this format
     #[arg(short, long, value_parser = format)]
     pub format: Option<ArchiveFormat>,
-    /// How hard to compress
-    #[arg(short, long, value_enum, default_value_t = LevelArg::Normal)]
-    pub level: LevelArg,
+    /// How hard to compress (default: normal; not available for boxit)
+    #[arg(short, long, value_enum)]
+    pub level: Option<LevelArg>,
     /// Compression method, for zip and 7z; the usual one of the format by
     /// default
     #[arg(short, long, value_enum)]
@@ -346,9 +359,9 @@ pub struct ConvertArgs {
     /// Format of the new archive; told by its name by default
     #[arg(short, long, value_parser = format)]
     pub format: Option<ArchiveFormat>,
-    /// How hard to compress
-    #[arg(short, long, value_enum, default_value_t = LevelArg::Normal)]
-    pub level: LevelArg,
+    /// How hard to compress (default: normal; not available for boxit)
+    #[arg(short, long, value_enum)]
+    pub level: Option<LevelArg>,
     /// Password of the archive that is read
     #[arg(short, long, env = "BOXIT_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
@@ -387,9 +400,9 @@ pub struct EstimateArgs {
     /// Format to estimate
     #[arg(short, long, value_parser = format, default_value = "zip")]
     pub format: ArchiveFormat,
-    /// How hard to compress
-    #[arg(short, long, value_enum, default_value_t = LevelArg::Normal)]
-    pub level: LevelArg,
+    /// How hard to compress (default: normal; not available for boxit)
+    #[arg(short, long, value_enum)]
+    pub level: Option<LevelArg>,
     #[command(flatten)]
     pub common: CommonArgs,
 }

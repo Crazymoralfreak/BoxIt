@@ -17,6 +17,7 @@ const METHOD_NAMES: Record<Method, string> = {
   ppmd: "PPMd",
   zstd: "Zstandard",
   xz: "XZ",
+  hybrid: "Hybrid",
 };
 
 export function methodName(method: Method): string {
@@ -25,7 +26,7 @@ export function methodName(method: Method): string {
 
 /** A format as it is written: `ZIP`, `7Z`, `TAR.GZ`. */
 export function formatName(format: ArchiveFormat): string {
-  return format.toUpperCase();
+  return format === "boxit" ? "BoxIt" : format.toUpperCase();
 }
 
 /** The last part of a path, whichever way its slashes lean. */

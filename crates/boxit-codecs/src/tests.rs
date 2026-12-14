@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read};
+use std::io::{self, BufWriter, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,154 @@ use crate::{can_encrypt, create, methods, open, open_source, reader, OpenOptions
 
 mod rewriting;
 
-const CONTAINERS: [ArchiveFormat; 8] = [
+// Independent fixture, not produced by the writer under test. A v1 file
+// named "x", with one stored block containing "abc".
+const V1: &[u8] = &[
+    0x42, 0x4f, 0x58, 0x49, 0x54, 13, 10, 26, 1, 0, 97, 98, 99, 1, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0,
+    0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0xc2, 0x41, 0x24, 0x35, 0, 0,
+    0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 120, 13, 0, 0, 0, 0, 0, 0, 0, 60,
+    0, 0, 0, 0, 0, 0, 0, 0x6f, 0xfb, 0x54, 0x70,
+];
+
+#[test]
+fn boxit_v1_fixed_wire_image() {
+    let ctx = context(1);
+    let mut archive = open_source(
+        Source::memory("old.zip", V1.to_vec()),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(archive.format, ArchiveFormat::BoxIt);
+    let sink = Collector::default();
+    archive
+        .reader
+        .extract(&Selection::All, &sink, &ctx)
+        .unwrap();
+    assert_eq!(sink.by_path()["x"].data, b"abc");
+    let mut bytes = Cursor::new(Vec::new());
+    let options = CreateOptions::new(ArchiveFormat::BoxIt);
+    let mut writer = create(&mut bytes, &options, ctx.budget).unwrap();
+    writer
+        .add(&EntryMeta::file("x", 3), &mut &b"abc"[..], &ctx)
+        .unwrap();
+    writer.finish().unwrap();
+    assert_eq!(bytes.into_inner(), V1);
+}
+
+#[test]
+fn boxit_ties_are_local_and_skipped_prefixes_do_not_shift_the_next_file() {
+    struct Prefix;
+    impl EntrySink for Prefix {
+        fn accept(&self, entry: &Entry, data: &mut dyn Read) -> Result<()> {
+            if entry.index == 0 {
+                let mut one = [0];
+                data.read_exact(&mut one)?;
+                assert_eq!(one, [42]);
+            } else {
+                let mut bytes = Vec::new();
+                data.read_to_end(&mut bytes)?;
+                assert_eq!(bytes, [8,9]);
+            }
+            Ok(())
+        }
+    }
+    let tmp = TempDir::new().unwrap();
+    let ctx = context(2);
+    let tree = vec![
+        file("first", vec![42; 1234], 0),
+        folder("empty", 0),
+        file("next", vec![8,9], 0),
+        file("separate", vec![5; 1<<20], 0),
+    ];
+    let path = pack(&tmp, &fast(ArchiveFormat::BoxIt), &tree, &ctx).unwrap();
+    let mut opened = open(&path, OpenOptions::default()).unwrap();
+    assert_eq!(opened.reader.tied(0, &ctx).unwrap(), [2]);
+    for id in [1, 2, 3, 4] {
+        assert_eq!(opened.reader.tied(id, &ctx).unwrap(), []);
+    }
+    opened.reader.extract(&Selection::indexes(vec![0,2]), &Prefix, &ctx).unwrap();
+}
+
+#[test]
+fn boxit_rejects_wrong_ranges_versions_and_methods() {
+    let ctx = context(1);
+    for (at, value) in [
+        (0, 0),
+        (8, 2),
+        (21, 11),
+        (29, 4),
+        (37, 5),
+        (45, 4),
+        (50, 1),
+        (58, 4),
+        (66, 1),
+        (66, 9),
+        (67, 32),
+        (72, 255),
+        (73, 0),
+    ] {
+        let mut bytes = V1.to_vec();
+        bytes[at] = value;
+        let crc = crc32fast::hash(&bytes[13..73]);
+        bytes[89..].copy_from_slice(&crc.to_le_bytes());
+        let mut archive = reader(
+            ArchiveFormat::BoxIt,
+            Source::memory("x", bytes),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        assert!(archive.entries(&ctx).is_err(), "accepted change at {at}");
+    }
+}
+
+#[test]
+fn boxit_selection_skips_unrelated_data_and_obeys_the_budget() {
+    const BLOCK: usize = 1 << 20;
+    let tmp = TempDir::new().unwrap();
+    let mut ctx = context(4);
+    let mut tree = vec![file("before", pattern(BLOCK), 0)];
+    for n in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, 4 * BLOCK + 17] {
+        let (mut meta, bytes) = file(&format!("файлы/{n}"), pattern(n), 1);
+        meta.created = Some(Timestamp {
+            seconds: -7,
+            nanos: 1,
+        });
+        meta.accessed = Some(stamp(8));
+        tree.push((meta, bytes));
+    }
+    let options = CreateOptions::new(ArchiveFormat::BoxIt);
+    let path = pack(&tmp, &options, &tree, &ctx).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[10] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(unpack_all(&path, &ctx).is_err());
+    tree.remove(0);
+    for memory in [32 << 20, 8 << 20] {
+        ctx.budget.memory = memory;
+        let result = unpack(
+            &path,
+            OpenOptions::default(),
+            &Selection::paths(["файлы"]),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(result.got.len(), tree.len());
+        for (meta, expected) in &tree {
+            let got = &result.got[&meta.path];
+            assert_eq!(&got.entry.meta, meta);
+            assert!(&got.data == expected);
+        }
+    }
+    ctx.budget.memory -= 1;
+    assert_eq!(unpack_all(&path, &ctx).unwrap_err().code, "notEnoughMemory");
+    assert_eq!(
+        pack(&tmp, &options, &tree, &ctx).unwrap_err().code,
+        "notEnoughMemory"
+    );
+}
+
+const CONTAINERS: [ArchiveFormat; 9] = [
+    ArchiveFormat::BoxIt,
     ArchiveFormat::Zip,
     ArchiveFormat::SevenZ,
     ArchiveFormat::Tar,
@@ -324,7 +471,10 @@ fn unpack_all(path: &Path, ctx: &OpContext) -> Result<Unpacked> {
 
 /// Whether a format keeps times finer than a second.
 fn keeps_fractions(format: ArchiveFormat) -> bool {
-    matches!(format, ArchiveFormat::Zip | ArchiveFormat::SevenZ)
+    matches!(
+        format,
+        ArchiveFormat::Zip | ArchiveFormat::SevenZ | ArchiveFormat::BoxIt
+    )
 }
 
 fn assert_same(tree: &Tree, unpacked: &Unpacked, label: &str) {
@@ -554,7 +704,7 @@ fn links_keep_their_targets() {
         assert_eq!(got.data, b"");
         assert_eq!(unpacked.got.len(), tree.len(), "{}", format.id());
     }
-    // Another name of a file is something only tar can hold.
+    // Both tar and BoxIt can give another name to the same file.
     let mut hard = EntryMeta::file("docs/again.txt", 0);
     hard.kind = EntryKind::Hardlink;
     hard.link_target = Some(String::from("docs/readme.txt"));
@@ -563,7 +713,7 @@ fn links_keep_their_targets() {
     tree.push((hard, Vec::new()));
     for format in CONTAINERS {
         let packed = pack(&folder, &fast(format), &tree, &ctx);
-        if format.is_tar() {
+        if format.is_tar() || format == ArchiveFormat::BoxIt {
             let unpacked = unpack_all(&packed.expect(format.id()), &ctx).expect(format.id());
             let got = &unpacked.got["docs/again.txt"].entry.meta;
             assert_eq!(got.kind, EntryKind::Hardlink);

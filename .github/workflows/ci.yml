@@ -46,6 +46,9 @@ jobs:
       - name: One version in every file
         run: npm run version:check
 
+      - name: Release criteria and evidence
+        run: node --test scripts/*.test.mjs
+
   rust:
     name: Rust (Windows)
     runs-on: windows-latest
@@ -140,6 +143,9 @@ jobs:
           BOXIT_INTEROP: ${{ matrix.interop }}
         run: cargo test --workspace --exclude boxit --locked
 
+      - name: BoxIt v1 disk round trips (three small corpora)
+        run: cargo test -p boxit-engine --lib --locked create::tests::boxit_disk_smoke -- --exact
+
       # RAR is read by code under a licence of its own, behind a feature: a
       # build without the feature must stand on its own.
       - name: Tests of the readers without UnRAR
@@ -171,9 +177,6 @@ jobs:
         checks:
           - advisories
           - bans licenses sources
-    # A new advisory about a dependency is a reason to look, not a reason to
-    # block unrelated work.
-    continue-on-error: ${{ matrix.checks == 'advisories' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -184,8 +187,6 @@ jobs:
   audit:
     name: Security advisories (cargo audit)
     runs-on: ubuntu-latest
-    # Reported, not blocking, for the same reason as the advisories above.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 

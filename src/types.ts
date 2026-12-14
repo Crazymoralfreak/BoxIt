@@ -29,7 +29,7 @@ export type ArchiveFormat = string;
 export const LEVELS = ["store", "fast", "normal", "maximum", "ultra"] as const;
 export type Level = (typeof LEVELS)[number];
 
-export type Method = "store" | "deflate" | "deflate64" | "bzip2" | "lzma" | "lzma2" | "ppmd" | "zstd" | "xz";
+export type Method = "store" | "deflate" | "deflate64" | "bzip2" | "lzma" | "lzma2" | "ppmd" | "zstd" | "xz" | "hybrid";
 
 export const CONFLICT_POLICIES = ["ask", "skip", "overwrite", "rename"] as const;
 export type ConflictPolicy = (typeof CONFLICT_POLICIES)[number];
@@ -84,6 +84,9 @@ export interface FormatInfo {
   /** Extensions of the files of the format, the main one first. */
   extensions: string[];
   canWrite: boolean;
+  canUpdate: boolean;
+  canRepair: boolean;
+  selfExtracting: boolean;
   /** The format holds one compressed file, not files and folders. */
   singleFile: boolean;
   /** The methods to choose from, the usual one first; none for a format that has one. */

@@ -117,6 +117,7 @@ fn help_is_not_a_failure_and_nonsense_is() {
 #[test]
 fn values_are_read_the_way_people_write_them() {
     assert_eq!(format("7z"), Ok(ArchiveFormat::SevenZ));
+    assert_eq!(format(".BOXIT"), Ok(ArchiveFormat::BoxIt));
     assert_eq!(format(".TGZ"), Ok(ArchiveFormat::TarGz));
     assert_eq!(format("tar.zst"), Ok(ArchiveFormat::TarZst));
     // Read, but not created.
@@ -166,7 +167,7 @@ fn an_archive_goes_round_through_the_commands() {
     let root = TempDir::new().unwrap();
     let project = plant(root.path());
     let wanted = tree(root.path());
-    for name in ["a.zip", "a.7z", "a.tar.gz", "a.tar.zst"] {
+    for name in ["a.zip", "a.7z", "a.tar.gz", "a.tar.zst", "a.boxit"] {
         let archive = root.path().join("archives").join(name);
         let archive = text_of(&archive);
         assert_eq!(boxit(&["create", archive, &project]), EXIT_OK, "{name}");
@@ -179,6 +180,57 @@ fn an_archive_goes_round_through_the_commands() {
             "{name}"
         );
         assert_eq!(tree(&unpacked), wanted, "{name}");
+    }
+}
+
+#[test]
+fn boxit_reads_by_signature_and_extracts_only_the_selection() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("archive.bin");
+    let archive = text_of(&archive);
+    assert_eq!(
+        boxit(&["create", archive, &project, "--format", "boxit", "-j", "2"]),
+        EXIT_OK
+    );
+    let wanted = "project/docs/пример.txt";
+    assert_eq!(boxit(&["test", archive, wanted]), EXIT_OK);
+    let out = root.path().join("out");
+    assert_eq!(
+        boxit(&["extract", archive, wanted, "-o", text_of(&out), "-j", "1"]),
+        EXIT_OK
+    );
+    assert_eq!(fs::read_to_string(out.join(wanted)).unwrap(), "привет");
+    assert!(!out.join("project/docs/long.txt").exists());
+    assert!(!out.join("project/readme.txt").exists());
+
+    let original = fs::read(archive).unwrap();
+    assert_eq!(boxit(&["update", archive, "--delete", wanted]), EXIT_FAILED);
+    assert_eq!(boxit(&["repair", archive]), EXIT_FAILED);
+    assert_eq!(fs::read(archive).unwrap(), original);
+}
+
+#[test]
+fn boxit_rejects_unsupported_creation_options() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("archive.boxit");
+    for flags in [
+        &["--level", "normal"][..],
+        &["--level", "store"],
+        &["--method", "zstd"],
+        &["--dictionary", "1m"],
+        &["--no-solid"],
+        &["--comment", "text"],
+        &["--password", "secret"],
+        &["--ask-password"],
+        &["--encrypt-names"],
+        &["--sfx"],
+    ] {
+        let mut args = vec!["create", text_of(&archive), &project];
+        args.extend_from_slice(flags);
+        assert_eq!(boxit(&args), EXIT_FAILED, "{flags:?}");
+        assert!(!archive.exists() && !archive.with_extension("exe").exists());
     }
 }
 

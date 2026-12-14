@@ -99,7 +99,7 @@ const EXTENSIONS: &[&str] = &[
     "zip", "zipx", "jar", "war", "ear", "apk", "ipa", "xpi", "epub", "7z", "tar", "gtar", "ustar",
     "tgz", "taz", "tbz2", "tbz", "tb2", "txz", "tzst", "tlz4", "gz", "gzip", "bz2", "bzip2", "xz",
     "zst", "zstd", "lz4", "rar", "cab", "iso", "ar", "a", "deb", "lib", "cpio", "lha", "lzh",
-    "wim", "swm", "esd",
+    "wim", "swm", "esd", "boxit",
 ];
 
 /// Whether the file name is one of the archive types BoxIt opens.
@@ -180,6 +180,7 @@ mod tests {
         ];
         assert_eq!(actions_for(&[]), expected);
         assert_eq!(actions_for(&["a.RAR".into()]), expected);
+        assert_eq!(actions_for(&["проект.BOXIT".into()]), expected);
         assert_eq!(
             actions_for(&["a.zip".into(), "notes.tar.gz".into()]),
             expected

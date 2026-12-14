@@ -565,7 +565,7 @@ fn compression(options: &CreateOptions) -> Result<(CompressionMethod, Option<i64
         Method::Xz => (CompressionMethod::Xz, None),
         Method::Ppmd => (CompressionMethod::Ppmd, None),
         // Read, and not written.
-        method @ (Method::Deflate64 | Method::Lzma | Method::Lzma2) => {
+        method @ (Method::Deflate64 | Method::Lzma | Method::Lzma2 | Method::Hybrid) => {
             return Err(unsupported_method(method.name()));
         }
     })

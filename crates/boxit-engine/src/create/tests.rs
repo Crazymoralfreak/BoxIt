@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::Ordering;
 
+use boxit_codecs::corpus::{Scale, Set};
 use boxit_codecs::OpenOptions as ArchiveOptions;
 use boxit_core::{ArchiveFormat, ExtractOptions, Level, Selection};
 use tempfile::TempDir;
@@ -11,7 +12,8 @@ use crate::archive::Archive;
 use crate::jobs::{JobKind, JobState, Jobs};
 use crate::testing::{lines, plant, tree, Watch};
 
-const FORMATS: [ArchiveFormat; 6] = [
+const FORMATS: [ArchiveFormat; 7] = [
+    ArchiveFormat::BoxIt,
     ArchiveFormat::Zip,
     ArchiveFormat::SevenZ,
     ArchiveFormat::Tar,
@@ -19,6 +21,57 @@ const FORMATS: [ArchiveFormat; 6] = [
     ArchiveFormat::TarXz,
     ArchiveFormat::TarZst,
 ];
+
+fn same_tree(original: &Path, restored: &Path) {
+    assert_eq!(
+        fs::read_dir(original).unwrap().count(),
+        fs::read_dir(restored).unwrap().count()
+    );
+    for child in fs::read_dir(original).unwrap() {
+        let child = child.unwrap();
+        let copy = restored.join(child.file_name());
+        if child.file_type().unwrap().is_dir() {
+            same_tree(&child.path(), &copy);
+        } else {
+            assert!(
+                fs::read(child.path()).unwrap() == fs::read(&copy).unwrap(),
+                "{copy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn boxit_disk_smoke() {
+    for set in Set::HISTORICAL {
+        let tmp = TempDir::new().unwrap();
+        let input = tmp.path().join(set.name());
+        let bytes = set.write_tree(Scale::Small, &input).unwrap();
+        let path = tmp.path().join("test.boxit");
+        let out = tmp.path().join("restored");
+        let watch = Arc::new(Watch::default());
+        let ctx = OpContext {
+            progress: watch.clone(),
+            ..OpContext::silent()
+        };
+        let req = CreateRequest::new(
+            vec![input.clone()],
+            path.clone(),
+            CreateOptions::new(ArchiveFormat::BoxIt),
+        );
+        let packed = create(&req, &ctx).unwrap();
+        assert_eq!(packed.bytes, bytes);
+        assert_eq!(watch.advanced.swap(0, Ordering::SeqCst), bytes);
+        assert_eq!(packed.packed, fs::metadata(&path).unwrap().len());
+        let mut archive = Archive::open(&path, ArchiveOptions::default()).unwrap();
+        archive
+            .extract(&out, Selection::All, ExtractOptions::default(), &ctx)
+            .unwrap();
+        assert_eq!(watch.advanced.load(Ordering::SeqCst), bytes);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        same_tree(&input, &out.join(set.name()));
+    }
+}
 
 /// A folder to store: `work/project` with its files, and a file next to it.
 fn sample(root: &Path) -> Vec<PathBuf> {

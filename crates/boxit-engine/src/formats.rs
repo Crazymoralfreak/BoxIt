@@ -4,7 +4,7 @@
 
 use boxit_codecs::names::{NameEncoding, NAME_ENCODINGS};
 use boxit_codecs::plan;
-use boxit_core::{ArchiveFormat, CreateOptions, Error, Method, Result, Stream};
+use boxit_core::{ArchiveFormat, CreateOptions, Error, Level, Method, Result, Stream};
 use serde::Serialize;
 
 /// A format as the dialogs see it.
@@ -16,6 +16,9 @@ pub struct FormatInfo {
     pub extensions: &'static [&'static str],
     /// Archives of the format can be created, not only read.
     pub can_write: bool,
+    pub can_update: bool,
+    pub can_repair: bool,
+    pub self_extracting: bool,
     /// The format holds one compressed file, not files and folders.
     pub single_file: bool,
     /// The methods to choose from, the usual one first; none for a format
@@ -33,6 +36,39 @@ pub struct FormatInfo {
     /// Files can be compressed together or apart.
     pub solid: bool,
     pub comment: bool,
+}
+
+/// Creating a BoxIt archive is supported, but rewriting one is not.
+pub fn can_update(format: ArchiveFormat) -> bool {
+    format.can_write() && format != ArchiveFormat::BoxIt
+}
+
+/// Reject unsupported choices before queuing a job or creating a file.
+/// The hybrid encoder makes its own compression decisions.
+pub fn validate_creation(options: &CreateOptions) -> Result<()> {
+    if options.format != ArchiveFormat::BoxIt {
+        return Ok(());
+    }
+    let format = options.format.id();
+    if options.encrypt_names || options.password.is_some() {
+        return Err(Error::new("encryptionUnsupported").with("format", format));
+    }
+    let option = if options.level != Level::default() {
+        "--level"
+    } else if !matches!(options.method, None | Some(Method::Hybrid)) {
+        "--method"
+    } else if options.dictionary.is_some() {
+        "--dictionary"
+    } else if !options.solid {
+        "--no-solid"
+    } else if options.comment.is_some() {
+        "--comment"
+    } else {
+        return Ok(());
+    };
+    Err(Error::new("unsupportedOption")
+        .with("format", format)
+        .with("option", option))
 }
 
 /// Whether the dictionary of this method of this format has a size to
@@ -56,15 +92,18 @@ fn info(format: ArchiveFormat) -> FormatInfo {
         id: format,
         extensions: format.extensions(),
         can_write: format.can_write(),
+        can_update: can_update(format),
+        can_repair: boxit_codecs::can_repair(format),
+        self_extracting: crate::create::unpacks_itself(format),
         single_file: format.is_single_file(),
-        methods,
+        methods: if methods.len() > 1 { methods } else { &[] },
         method,
         dictionary: offered
             .iter()
             .copied()
             .filter(|method| has_dictionary(format, *method))
             .collect(),
-        levels: format != ArchiveFormat::Tar,
+        levels: !matches!(format, ArchiveFormat::Tar | ArchiveFormat::BoxIt),
         encrypt: boxit_codecs::can_encrypt(format),
         encrypt_names: format == ArchiveFormat::SevenZ,
         solid: format == ArchiveFormat::SevenZ,
@@ -132,6 +171,7 @@ mod tests {
     fn the_options_of_a_format_are_the_ones_it_honours() {
         let zip = of(ArchiveFormat::Zip);
         assert!(zip.encrypt && zip.comment && !zip.solid && !zip.encrypt_names);
+        assert!(zip.can_update && zip.can_repair && zip.self_extracting);
         assert_eq!(zip.dictionary, []);
         assert!(zip.methods.contains(&Method::Zstd));
 
@@ -143,11 +183,36 @@ mod tests {
         assert!(!tar.levels && !tar.encrypt && tar.methods.is_empty());
         assert_eq!(tar.method, Method::Store);
 
+        let boxit = of(ArchiveFormat::BoxIt);
+        assert!(boxit.can_write && !boxit.single_file);
+        assert!(!boxit.can_update && !boxit.can_repair && !boxit.self_extracting);
+        assert!(!boxit.levels && boxit.methods.is_empty() && boxit.dictionary.is_empty());
+        assert!(!boxit.encrypt && !boxit.encrypt_names && !boxit.solid && !boxit.comment);
+        assert_eq!(boxit.method, Method::Hybrid);
+        assert_eq!(boxit.extensions, ["boxit"]);
+
         assert_eq!(of(ArchiveFormat::TarXz).dictionary, [Method::Xz]);
         assert_eq!(of(ArchiveFormat::Zst).dictionary, [Method::Zstd]);
         assert_eq!(of(ArchiveFormat::TarGz).dictionary, []);
         assert!(of(ArchiveFormat::Gz).single_file && !of(ArchiveFormat::TarGz).single_file);
         assert!(!of(ArchiveFormat::Rar).can_write);
+    }
+
+    #[test]
+    fn hybrid_accepts_defaults_and_a_thread_limit() {
+        let mut options = CreateOptions::new(ArchiveFormat::BoxIt);
+        options.threads = 2;
+        assert!(validate_creation(&options).is_ok());
+        options.method = Some(Method::Hybrid);
+        assert!(validate_creation(&options).is_ok());
+        options.level = Level::Store;
+        assert_eq!(
+            validate_creation(&options).unwrap_err().code,
+            "unsupportedOption"
+        );
+        options.format = ArchiveFormat::Zip;
+        options.method = None;
+        assert!(validate_creation(&options).is_ok());
     }
 
     #[test]

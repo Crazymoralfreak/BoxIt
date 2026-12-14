@@ -14,6 +14,17 @@ use lzma_rust2::LzmaOptions;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 
+// One slot owns a 1 MiB input and output, codec workspace and any result
+// waiting for earlier blocks. Never enqueue a second batch behind the first.
+const SLOT: u64 = 8 * MIB;
+
+pub(crate) fn boxit_workers(budget: Budget) -> usize {
+    budget
+        .threads
+        .clamp(1, 64)
+        .min((budget.memory / SLOT) as usize)
+}
+
 /// The level of zlib for a level of ours.
 pub fn deflate_level(level: Level) -> u32 {
     match level {
@@ -120,6 +131,7 @@ pub fn method(options: &CreateOptions) -> Method {
         return method;
     }
     match options.format {
+        ArchiveFormat::BoxIt => Method::Hybrid,
         ArchiveFormat::SevenZ => Method::Lzma2,
         ArchiveFormat::TarXz | ArchiveFormat::Xz => Method::Xz,
         ArchiveFormat::TarZst | ArchiveFormat::Zst => Method::Zstd,
@@ -138,6 +150,7 @@ pub fn memory_to_create(options: &CreateOptions, budget: Budget) -> u64 {
         Some(Stream::Lz4) => MIB,
         Some(Stream::Gzip) => threads * 3 * MIB,
         _ => match method(options) {
+            Method::Hybrid => return boxit_workers(budget).max(1) as u64 * SLOT,
             Method::Store => 0,
             Method::Deflate | Method::Deflate64 => threads * 3 * MIB,
             Method::Bzip2 => threads * u64::from(bzip2_level(options.level)) * 4 * MIB,

@@ -3,7 +3,8 @@
     "ok": "확인",
     "cancel": "취소",
     "close": "닫기",
-    "browse": "찾아보기…"
+    "browse": "찾아보기…",
+    "boxitExperimental": ".boxit은 압축 방식을 자동으로 선택하는 실험적 형식입니다. 이 형식을 지원하는 BoxIt 버전에서만 압축 파일을 열 수 있습니다. 최대 스레드 수: {count}개."
   },
   "toolbar": {
     "open": "열기",
@@ -378,6 +379,7 @@
     "unsupportedFormat": "이 BoxIt 빌드는 {format} 형식을 읽지 않습니다",
     "unsupportedArchive": "이 압축 파일은 BoxIt이 읽을 수 없는 방식으로 만들어졌습니다",
     "unsupportedMethod": "지원하지 않는 압축 방식입니다: {method}",
+    "unsupportedOption": "{format} 형식은 {option} 옵션을 지원하지 않습니다",
     "notEnoughMemory": "이 압축 파일을 풀 메모리가 부족합니다",
     "cannotCreate": "{format} 형식의 압축 파일은 읽기만 할 수 있습니다",
     "cannotModify": "{format} 형식의 압축 파일은 바꿀 수 없습니다",

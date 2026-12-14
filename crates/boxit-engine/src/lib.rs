@@ -18,6 +18,7 @@ pub mod logging;
 pub mod passwords;
 pub mod paths;
 pub mod preview;
+mod profiling;
 pub mod repair;
 pub mod sessions;
 pub mod settings;

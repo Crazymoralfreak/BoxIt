@@ -179,3 +179,29 @@ fn a_format_that_is_only_read_is_not_changed() {
     .unwrap_err();
     assert_eq!(error.code, "nothingToAdd");
 }
+
+#[test]
+fn an_experimental_boxit_archive_cannot_be_rewritten() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(
+        root.path(),
+        "notes.boxit",
+        CreateOptions::new(ArchiveFormat::BoxIt),
+    );
+    let removed = index_of(&archive, "set/note.txt");
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive,
+            removed: [removed].into_iter().collect(),
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "cannotModify");
+    assert_eq!(error.params.get("format").map(String::as_str), Some("boxit"));
+}

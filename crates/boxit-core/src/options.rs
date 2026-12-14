@@ -146,6 +146,7 @@ impl Level {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Method {
+    Hybrid,
     Store,
     Deflate,
     Deflate64,
@@ -161,6 +162,7 @@ impl Method {
     /// The name shown in the list of an archive.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Hybrid => "Hybrid",
             Self::Store => "Store",
             Self::Deflate => "Deflate",
             Self::Deflate64 => "Deflate64",

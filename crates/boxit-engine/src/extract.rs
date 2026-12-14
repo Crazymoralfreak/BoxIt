@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use boxit_core::archive::FileProgress;
 use boxit_core::{
     ArchiveReader, Conflict, ConflictAnswer, ConflictPolicy, Entry, EntryKind, EntryMeta,
     EntrySink, Error, ExtractOptions, OpContext, Result, Selection, SymlinkPolicy,
@@ -511,7 +512,13 @@ impl Sink<'_> {
     }
 
     /// Copies the data of a file, counting it against the limits.
-    fn copy(&self, meta: &EntryMeta, data: &mut dyn Read, file: &mut fs::File) -> Result<u64> {
+    fn copy(
+        &self,
+        meta: &EntryMeta,
+        data: &mut dyn Read,
+        file: &mut fs::File,
+        progress: &mut FileProgress<'_>,
+    ) -> Result<u64> {
         let mut writer = Guarded::new(file, self.guard.file(&meta.path));
         BLOCK.with_borrow_mut(|block| {
             block.resize(COPY_BLOCK, 0);
@@ -524,7 +531,7 @@ impl Sink<'_> {
                     Err(error) => return Err(Error::from(error)),
                 };
                 writer.write_all(&block[..count])?;
-                self.ctx.progress.advance(count as u64);
+                progress.advance(count as u64);
             }
             Ok(writer.written())
         })
@@ -545,6 +552,7 @@ impl Sink<'_> {
         }
         let target = path.to_path(&self.content);
         let mut file = fsx::create_file(&target, meta)?;
+        let mut progress = FileProgress::new(self.ctx.progress.as_ref(), &meta.path, meta.size);
         // The declared size is a hint from a stranger: it is used only when
         // it is within the limits, and corrected once the data is written.
         let reserved = meta.size.filter(|size| {
@@ -555,7 +563,7 @@ impl Sink<'_> {
             // still takes the data.
             let _ = file.set_len(size);
         }
-        let written = self.copy(meta, data, &mut file)?;
+        let written = self.copy(meta, data, &mut file, &mut progress)?;
         if reserved.is_some_and(|size| size != written) {
             file.set_len(written)?;
         }
@@ -569,6 +577,7 @@ impl Sink<'_> {
         }
         self.counts.files.fetch_add(1, Ordering::Relaxed);
         self.counts.bytes.fetch_add(written, Ordering::Relaxed);
+        progress.finish();
         Ok(None)
     }
 
@@ -729,11 +738,15 @@ impl Sink<'_> {
 impl EntrySink for Sink<'_> {
     fn accept(&self, entry: &Entry, data: &mut dyn Read) -> Result<()> {
         self.ctx.checkpoint()?;
-        self.ctx.progress.entry(&entry.meta.path);
-        self.counts.seen.fetch_add(1, Ordering::Relaxed);
-        if let Some(reason) = self.place(&entry.meta, data)? {
+        let skipped = self.place(&entry.meta, data)?;
+        // Only a file that was actually read has its own completion.
+        if skipped.is_some() || !entry.meta.is_file() {
+            self.ctx.progress.entry_done(&entry.meta.path);
+        }
+        if let Some(reason) = skipped {
             self.skip(&entry.meta, reason);
         }
+        self.counts.seen.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -791,23 +804,26 @@ pub fn extract(
                     .filter(|entry| request.selection.contains(entry) && entry.meta.is_file())
             };
             sink.guard.declare(
-                files().map(|entry| (entry.meta.path.as_str(), entry.meta.size.unwrap_or(0))),
+                files().filter_map(|entry| Some((entry.meta.path.as_str(), entry.meta.size?))),
             )?;
-            let bytes: u64 = files().map(|entry| entry.meta.size.unwrap_or(0)).sum();
+            let bytes = files().try_fold(0u64, |sum, entry| sum.checked_add(entry.meta.size?));
             let count = entries
                 .iter()
                 .filter(|entry| request.selection.contains(entry))
                 .count();
-            ctx.progress.total(Some(bytes), Some(count as u64));
+            ctx.progress.total(bytes, Some(count as u64));
         }
         reader.extract(&request.selection, &sink, ctx)?;
         ctx.checkpoint()?;
-        if !request.selection.is_all() && sink.counts.seen.load(Ordering::Relaxed) == 0 {
+        let seen = sink.counts.seen.load(Ordering::Relaxed);
+        if !request.selection.is_all() && seen == 0 {
             return Err(nothing_matched(&request.selection));
         }
+        ctx.progress.finalizing(seen);
         sink.finish_folders();
         Ok(())
     })?;
+    ctx.checkpoint()?;
     commit(&mut staging, &destination)?;
     Ok(sink.outcome())
 }

@@ -87,6 +87,8 @@
       "extract": "Create when they stay inside the folder",
       "ask": "Ask about each"
     },
+    "sequential": "Files in this format are extracted one at a time.",
+    "blocks": "Independent blocks are extracted in parallel. The number of threads depends on the archive structure and available memory.",
     "start": "Extract"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "Dictionary",
     "dictionaryAuto": "By the compression level",
     "threads": "Threads",
-    "threadsAuto": "All ({count})",
+    "threadsAuto": "Auto (up to {count})",
     "solid": "Compress the files together: a smaller archive, slower access to one file",
     "volume": "Split into volumes",
     "volumeNone": "Do not split",
@@ -149,6 +151,16 @@
     "title": "Operations",
     "empty": "No operations",
     "clear": "Remove the finished",
+    "background": "Run in background",
+    "details": "Details",
+    "preparing": "Preparing…",
+    "finalizing": "Finishing writing…",
+    "elapsed": "Elapsed",
+    "remaining": "Remaining",
+    "processed": "Processed",
+    "currentFile": "Current file",
+    "moreActive": "Also running: {count}",
+    "rate": "Speed",
     "kind": {
       "extract": "Extraction",
       "create": "Creation",
@@ -242,6 +254,9 @@
     "extractHere": "Extract here",
     "extractTo": "Extract to a folder",
     "add": "Add to an archive",
+    "addDialog": "Add to an archive…",
+    "addZip": "Compress to ZIP",
+    "add7z": "Compress to 7z",
     "email": "Compress and email"
   },
   "files": {

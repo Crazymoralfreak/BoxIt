@@ -87,6 +87,8 @@
       "extract": "フォルダー内に収まるときだけ作る",
       "ask": "一つずつ確認する"
     },
+    "sequential": "この形式ではファイルを順番に展開します。",
+    "blocks": "独立したブロックを並列に展開します。スレッド数はアーカイブの構造と使用可能なメモリ量によって決まります。",
     "start": "展開"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "辞書",
     "dictionaryAuto": "圧縮レベルに合わせる",
     "threads": "スレッド",
-    "threadsAuto": "すべて ({count})",
+    "threadsAuto": "自動 (最大 {count})",
     "solid": "ファイルをまとめて圧縮する: アーカイブは小さくなるが、一つのファイルへのアクセスは遅くなる",
     "volume": "ボリュームに分割",
     "volumeNone": "分割しない",
@@ -149,6 +151,16 @@
     "title": "操作",
     "empty": "操作はありません",
     "clear": "終わったものを取り除く",
+    "background": "バックグラウンドで実行",
+    "details": "詳細",
+    "preparing": "準備中…",
+    "finalizing": "書き込みの最終処理中…",
+    "elapsed": "経過時間",
+    "remaining": "残り時間",
+    "processed": "処理済み",
+    "currentFile": "処理中のファイル",
+    "moreActive": "ほかに実行中の操作: {count}",
+    "rate": "速度",
     "kind": {
       "extract": "展開",
       "create": "作成",
@@ -242,6 +254,9 @@
     "extractHere": "ここに展開",
     "extractTo": "フォルダーに展開",
     "add": "アーカイブに追加",
+    "addDialog": "アーカイブに追加…",
+    "addZip": "ZIP に圧縮",
+    "add7z": "7z に圧縮",
     "email": "圧縮して送る"
   },
   "files": {

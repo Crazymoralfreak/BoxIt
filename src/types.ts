@@ -15,6 +15,7 @@ export interface AppError {
 
 export interface AppInfo {
   version: string;
+  cores: number;
   dataDir: string;
   portable: boolean;
   systemLanguage: Language;
@@ -142,6 +143,7 @@ export interface ArchiveInfo {
   /** Bytes of content, as far as the archive tells before it is unpacked. */
   bytes: number;
   solid: boolean;
+  parallel: boolean;
   encrypted: boolean;
 }
 
@@ -322,6 +324,8 @@ export interface CreateResult {
 
 export interface JobInfo {
   id: number;
+  /** Explorer window responsible for this job's questions, or the main window. */
+  owner: string | null;
   kind: JobKind;
   /** The archive the job reads or writes. */
   archive: string;
@@ -334,6 +338,11 @@ export interface JobInfo {
   entriesTotal: number | null;
   /** What is being worked on right now. */
   current: string;
+  fileBytesDone: number;
+  fileBytesTotal: number | null;
+  activeFiles: number;
+  elapsedSeconds: number;
+  finalizing: boolean;
   /** Bytes of content a second, lately. */
   speed: number | null;
   etaSeconds: number | null;

@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use boxit_codecs::volumes;
+use boxit_core::archive::FileProgress;
 use boxit_core::{
-    ArchiveFormat, CreateOptions, DataSource, EntryKind, EntryMeta, Error, Item, OpContext,
-    Progress, Result,
+    ArchiveFormat, CreateOptions, DataSource, EntryKind, EntryMeta, Error, Item, OpContext, Result,
 };
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
@@ -118,19 +118,26 @@ fn at(error: io::Error, path: &Path) -> Error {
 struct DiskFile {
     path: PathBuf,
     name: String,
-    progress: Arc<dyn Progress>,
+    size: Option<u64>,
+    ctx: Arc<OpContext>,
 }
 
 struct Counted<'a> {
     file: File,
     source: &'a DiskFile,
+    progress: FileProgress<'a>,
 }
 
 impl Read for Counted<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.source.ctx.checkpoint().map_err(Error::into_io)?;
         match self.file.read(buffer) {
+            Ok(0) if !buffer.is_empty() => {
+                self.progress.finish();
+                Ok(0)
+            }
             Ok(count) => {
-                self.source.progress.advance(count as u64);
+                self.progress.advance(count as u64);
                 Ok(count)
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
@@ -141,11 +148,24 @@ impl Read for Counted<'_> {
     }
 }
 
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        // A size-limited reader (tar) stops without asking for EOF.
+        if self.source.size == Some(self.progress.bytes()) {
+            self.progress.finish();
+        }
+    }
+}
+
 impl DataSource for DiskFile {
     fn open(&self) -> Result<Box<dyn Read + Send + '_>> {
-        self.progress.entry(&self.name);
+        self.ctx.checkpoint()?;
         let file = fsx::open_sequential(&self.path).map_err(|error| at(error, &self.path))?;
-        Ok(Box::new(Counted { file, source: self }))
+        Ok(Box::new(Counted {
+            file,
+            source: self,
+            progress: FileProgress::new(self.ctx.progress.as_ref(), &self.name, self.size),
+        }))
     }
 }
 
@@ -292,7 +312,10 @@ fn write<W: Write + Seek + Send>(
 ) -> Result<W> {
     let mut output = BufWriter::with_capacity(OUTPUT_BUFFER, output);
     let mut writer = boxit_codecs::create(&mut output, options, ctx.budget)?;
+    let entries = items.len() as u64;
     writer.add_all(items, ctx)?;
+    ctx.checkpoint()?;
+    ctx.progress.finalizing(entries);
     writer.finish()?;
     ctx.checkpoint()?;
     output
@@ -307,6 +330,7 @@ pub(crate) struct Gathered {
     pub folders: u64,
     pub links: u64,
     pub bytes: u64,
+    bytes_known: bool,
 }
 
 /// The sources as entries, skipping the paths in `skip`. An empty result is
@@ -324,16 +348,23 @@ pub(crate) fn gather(sources: &[PathBuf], skip: &[PathBuf], ctx: &OpContext) -> 
         folders: 0,
         links: 0,
         bytes: 0,
+        bytes_known: true,
     };
+    let ctx = Arc::new(ctx.clone());
     for Found { meta, path } in found {
         match meta.kind {
             EntryKind::File => {
                 gathered.files += 1;
-                gathered.bytes += meta.size.unwrap_or(0);
+                if let Some(size) = meta.size {
+                    gathered.bytes += size;
+                } else {
+                    gathered.bytes_known = false;
+                }
                 let data = DiskFile {
                     path,
                     name: meta.path.clone(),
-                    progress: ctx.progress.clone(),
+                    size: meta.size,
+                    ctx: Arc::clone(&ctx),
                 };
                 gathered.items.push(Item::new(meta, data));
             }
@@ -389,8 +420,10 @@ pub fn create(request: &CreateRequest, ctx: &OpContext) -> Result<Created> {
         created.links = gathered.links;
         created.bytes = gathered.bytes;
         let items = gathered.items;
-        ctx.progress
-            .total(Some(created.bytes), Some(items.len() as u64));
+        ctx.progress.total(
+            gathered.bytes_known.then_some(created.bytes),
+            Some(items.len() as u64),
+        );
 
         let failed = |error: io::Error| at(error, &first);
         let options = &request.options;

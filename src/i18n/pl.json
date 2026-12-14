@@ -87,6 +87,8 @@
       "extract": "Twórz, gdy zostają w folderze",
       "ask": "Pytaj o każde"
     },
+    "sequential": "W tym formacie pliki są wypakowywane jeden po drugim.",
+    "blocks": "Niezależne bloki są wypakowywane równolegle. Liczba wątków zależy od struktury archiwum i ilości dostępnej pamięci.",
     "start": "Wypakuj"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "Słownik",
     "dictionaryAuto": "Według poziomu kompresji",
     "threads": "Wątki",
-    "threadsAuto": "Wszystkie ({count})",
+    "threadsAuto": "Automatycznie (do {count})",
     "solid": "Kompresuj pliki razem: mniejsze archiwum, wolniejszy dostęp do jednego pliku",
     "volume": "Podziel na woluminy",
     "volumeNone": "Nie dziel",
@@ -149,6 +151,16 @@
     "title": "Operacje",
     "empty": "Brak operacji",
     "clear": "Usuń zakończone",
+    "background": "Przenieś do tła",
+    "details": "Szczegóły",
+    "preparing": "Przygotowywanie…",
+    "finalizing": "Kończenie zapisu…",
+    "elapsed": "Upłynęło",
+    "remaining": "Pozostało",
+    "processed": "Przetworzono",
+    "currentFile": "Bieżący plik",
+    "moreActive": "Inne operacje w toku: {count}",
+    "rate": "Prędkość",
     "kind": {
       "extract": "Wypakowywanie",
       "create": "Tworzenie",
@@ -242,6 +254,9 @@
     "extractHere": "Wypakuj tutaj",
     "extractTo": "Wypakuj do folderu",
     "add": "Dodaj do archiwum",
+    "addDialog": "Dodaj do archiwum…",
+    "addZip": "Skompresuj do ZIP",
+    "add7z": "Skompresuj do 7z",
     "email": "Skompresuj i wyślij"
   },
   "files": {

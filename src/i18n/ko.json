@@ -87,6 +87,8 @@
       "extract": "폴더 안에 남을 때만 만들기",
       "ask": "하나씩 묻기"
     },
+    "sequential": "이 형식에서는 파일의 압축을 순서대로 풉니다.",
+    "blocks": "독립적인 블록의 압축을 병렬로 풉니다. 스레드 수는 압축 파일의 구조와 사용 가능한 메모리 용량에 따라 달라집니다.",
     "start": "압축 풀기"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "사전",
     "dictionaryAuto": "압축 수준에 맞춤",
     "threads": "스레드",
-    "threadsAuto": "모두 ({count})",
+    "threadsAuto": "자동 (최대 {count}개)",
     "solid": "파일을 함께 압축합니다. 압축 파일은 작아지지만 파일 하나를 꺼내는 일은 느려집니다",
     "volume": "볼륨으로 나누기",
     "volumeNone": "나누지 않음",
@@ -149,6 +151,16 @@
     "title": "작업",
     "empty": "작업 없음",
     "clear": "끝난 작업 제거",
+    "background": "백그라운드에서 실행",
+    "details": "자세히",
+    "preparing": "준비 중…",
+    "finalizing": "쓰기 마무리 중…",
+    "elapsed": "경과 시간",
+    "remaining": "남은 시간",
+    "processed": "처리량",
+    "currentFile": "현재 파일",
+    "moreActive": "실행 중인 다른 작업: {count}개",
+    "rate": "속도",
     "kind": {
       "extract": "압축 풀기",
       "create": "만들기",
@@ -242,6 +254,9 @@
     "extractHere": "여기에 풀기",
     "extractTo": "폴더에 풀기",
     "add": "압축 파일에 추가",
+    "addDialog": "압축 파일에 추가…",
+    "addZip": "ZIP으로 압축",
+    "add7z": "7z로 압축",
     "email": "압축해서 보내기"
   },
   "files": {

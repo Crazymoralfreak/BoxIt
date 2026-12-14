@@ -26,11 +26,15 @@ pub fn memory_for(total: u64, available: u64) -> u64 {
     half.min(available / 4 * 3).max(MEMORY_FLOOR.min(half))
 }
 
+pub fn available_threads() -> usize {
+    thread::available_parallelism().map_or(1, NonZero::get)
+}
+
 /// The budget of an operation on this machine. `threads` is the choice of
 /// the user; 0 takes one thread per processor.
 pub fn system(threads: usize) -> Budget {
     let threads = if threads == 0 {
-        thread::available_parallelism().map_or(1, NonZero::get)
+        available_threads()
     } else {
         threads
     };

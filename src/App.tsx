@@ -11,7 +11,7 @@ import { FilesPane } from "./browser/FilesPane";
 import { Icon, type IconName } from "./components/Icon";
 import { baseName } from "./format";
 import { I18nProvider, useT } from "./i18n";
-import { isFinished, progressOf } from "./jobs/state";
+import { isFinished, needsReview, progressOf, withJob } from "./jobs/state";
 import { Welcome } from "./pages/Welcome";
 import type {
   AppError,
@@ -31,6 +31,10 @@ import type {
 // What is not on the screen at the start is loaded when it is first shown.
 const PreviewPane = lazy(() => import("./preview/PreviewPane"));
 const JobsPanel = lazy(() => import("./jobs/JobsPanel"));
+const ProgressDialog = lazy(() => import("./jobs/ProgressDialog"));
+const Compact = lazy(() => import("./jobs/Compact"));
+const windowLabel = getCurrentWebview().label;
+const compact = windowLabel.startsWith("operation-");
 const QuestionDialog = lazy(() => import("./jobs/QuestionDialog"));
 const ExtractDialog = lazy(() => import("./dialogs/ExtractDialog"));
 const CreateDialog = lazy(() => import("./dialogs/CreateDialog"));
@@ -100,17 +104,6 @@ function showWindowAfterPaint() {
   });
 }
 
-/** The jobs with `job` put in its place: they stay in the order they were added. */
-function withJob(jobs: JobInfo[], job: JobInfo): JobInfo[] {
-  const place = jobs.findIndex((known) => known.id === job.id);
-  if (place < 0) {
-    return [...jobs, job].sort((one, other) => one.id - other.id);
-  }
-  const next = [...jobs];
-  next[place] = job;
-  return next;
-}
-
 function ToolButton({
   icon,
   label,
@@ -173,6 +166,17 @@ function Shell({
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [jobs, setJobs] = useState<JobInfo[]>([]);
   const [queueOpen, setQueueOpen] = useState(false);
+  const [progressId, setProgressId] = useState<number | null>(null);
+  const [visibleId, setVisibleId] = useState<number | null>(null);
+  const progress = jobs.find((job) => job.id === progressId);
+  useEffect(() => {
+    if (progressId === null) return;
+    const delay = window.setTimeout(() => setVisibleId(progressId), 250);
+    return () => window.clearTimeout(delay);
+  }, [progressId]);
+  useEffect(() => {
+    if (progress && isFinished(progress.state) && !needsReview(progress)) setProgressId(null);
+  }, [progress]);
   const [focused, setFocused] = useState<Row | null>(null);
   const [previewVersion, setPreviewVersion] = useState(0);
   const [filesOpen, setFilesOpen] = useState(false);
@@ -366,7 +370,7 @@ function Shell({
   };
 
   const onListKey = useEffectEvent((event: KeyboardEvent) => {
-    if (dialog !== null || locked !== null) {
+    if (dialog !== null || locked !== null || progress) {
       return;
     }
     const target = event.target as HTMLElement | null;
@@ -463,7 +467,7 @@ function Shell({
         void openArchive(job.archive);
       }
       const edit = editing.current;
-      if (job.kind === "extract" && edit && edit.path === "") {
+      if (!job.owner && job.kind === "extract" && edit && edit.path === "") {
         const destination = (job.result as ExtractResult).destination;
         const sep = destination.includes("\\") ? "\\" : "/";
         const file = destination.endsWith(sep) ? `${destination}${edit.name}` : `${destination}${sep}${edit.name}`;
@@ -488,12 +492,12 @@ function Shell({
   const onDrop = useEffectEvent((paths: string[]) => {
     setDropping(false);
     const foreign = paths.filter((path) => !OWN_DRAG.test(path));
-    if (!ownDrag.current && dialog === null && foreign.length > 0) {
+    if (!ownDrag.current && !progress && dialog === null && foreign.length > 0) {
       void openPaths(foreign);
     }
   });
   const onDragEnter = useEffectEvent((paths: string[]) => {
-    setDropping(!ownDrag.current && dialog === null && paths.some((path) => !OWN_DRAG.test(path)));
+    setDropping(!ownDrag.current && !progress && dialog === null && paths.some((path) => !OWN_DRAG.test(path)));
   });
   useEffect(() => {
     let cancelled = false;
@@ -534,7 +538,7 @@ function Shell({
 
   // The shortcuts of the window, by the place of the key so they work in any layout.
   const onShortcut = useEffectEvent((event: KeyboardEvent) => {
-    if (!(event.ctrlKey || event.metaKey) || event.altKey || dialog !== null || locked !== null) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || progress || dialog !== null || locked !== null) {
       return;
     }
     const actions: Record<string, (() => void) | undefined> = {
@@ -564,10 +568,13 @@ function Shell({
     return () => window.removeEventListener("keydown", listener);
   }, []);
 
-  const asking = jobs.find((job) => job.question !== null && job.question.id !== answered);
+  const asking = jobs.find((job) => !job.owner && job.question !== null && job.question.id !== answered);
   const reply = (job: JobInfo, question: number, answer: Reply) => {
     setAnswered(question);
-    api.jobAnswer(job.id, question, answer).catch((error: unknown) => fail(toAppError(error)));
+    api.jobAnswer(job.id, question, answer).catch((error: unknown) => {
+      setAnswered(null);
+      fail(toAppError(error));
+    });
   };
 
   const active = jobs.filter((job) => !isFinished(job.state));
@@ -578,15 +585,15 @@ function Shell({
     api.revealPath(path).catch((error: unknown) => fail(toAppError(error)));
   };
 
-  const extractStarted = (choices: ExtractChoices) => {
+  const extractStarted = (choices: ExtractChoices, id: number) => {
     setDialog(null);
-    setQueueOpen(true);
+    setProgressId(id);
     onSettings({ ...settings, extract: choices });
   };
 
-  const createStarted = (choices: CreateChoices) => {
+  const createStarted = (choices: CreateChoices, id: number) => {
     setDialog(null);
-    setQueueOpen(true);
+    setProgressId(id);
     // The dialog may have stored a password name after this render, so the
     // choices are written onto the settings the core has now.
     void api
@@ -739,7 +746,16 @@ function Shell({
 
       {queueOpen && (
         <Suspense fallback={null}>
-          <JobsPanel jobs={jobs} onClose={() => setQueueOpen(false)} onCleared={refreshJobs} onReveal={reveal} />
+          <JobsPanel jobs={jobs} onClose={() => setQueueOpen(false)} onCleared={refreshJobs} onReveal={reveal}
+            onDetails={(job) => {
+              if (job.owner) {
+                void api.showOperation(job.id);
+              } else {
+                setProgressId(job.id);
+                setVisibleId(job.id);
+              }
+            }}
+          />
         </Suspense>
       )}
 
@@ -787,6 +803,7 @@ function Shell({
         {dialog?.kind === "extract" && archive && (
           <ExtractDialog
             archive={archive}
+            cores={info.cores}
             picked={dialog.picked}
             choices={settings.extract}
             onStarted={extractStarted}
@@ -796,6 +813,7 @@ function Shell({
         {dialog?.kind === "create" && (
           <CreateDialog
             formats={boot.formats}
+            cores={info.cores}
             sources={dialog.sources}
             choices={settings.create}
             onStarted={createStarted}
@@ -828,6 +846,13 @@ function Shell({
             onSubmit={givePreviewPassword}
             onClose={() => setDialog(null)}
           />
+        )}
+        {progress && !asking && !dialog && !locked && !opening &&
+          (needsReview(progress) || (visibleId === progress.id && !isFinished(progress.state))) && (
+          <ProgressDialog job={progress} onClose={() => {
+            setProgressId(null);
+            if (!isFinished(progress.state)) setQueueOpen(true);
+          }} />
         )}
         {asking?.question && (
           <QuestionDialog
@@ -876,10 +901,10 @@ export default function App() {
 
   const ready = boot !== null || failure !== null;
   useEffect(() => {
-    if (ready) {
+    if (ready && (!compact || failure)) {
       showWindowAfterPaint();
     }
-  }, [ready]);
+  }, [ready, failure]);
 
   const stored = (settings: Settings) => {
     applyTheme(settings.theme);
@@ -913,7 +938,13 @@ export default function App() {
   const language = boot.settings.language || boot.info.systemLanguage;
   return (
     <I18nProvider language={language}>
-      <Shell boot={boot} problem={problem} onSettings={changeSettings} onRecent={refreshSettings} />
+      {compact ? (
+        <Suspense fallback={null}>
+          <Compact label={windowLabel} formats={boot.formats} choices={boot.settings.create} cores={boot.info.cores} />
+        </Suspense>
+      ) : (
+        <Shell boot={boot} problem={problem} onSettings={changeSettings} onRecent={refreshSettings} />
+      )}
     </I18nProvider>
   );
 }

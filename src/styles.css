@@ -968,6 +968,79 @@ input[type="radio"] {
   padding: 2px 0;
 }
 
+.operation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.operation-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.operation-line > :last-child {
+  flex: none;
+}
+
+.operation-meter .bar {
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 4px;
+}
+
+.operation.paused .bar > span {
+  animation-play-state: paused;
+  background: var(--text-dim);
+}
+
+.operation-stats {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 12px;
+  padding-block: 10px;
+  border-block: 1px solid var(--border);
+  margin: 0;
+}
+
+.operation-stats dt {
+  color: var(--text-dim);
+}
+
+.operation-stats dd {
+  text-align: end;
+  margin: 0;
+}
+
+.compact .scrim {
+  padding: 0;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.compact .dialog {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.compact .dialog-body {
+  flex: 1;
+}
+
+.compact .dialog-head .square {
+  display: none;
+}
+
+.compact .dialog-foot,
+.dialog:has(.operation) .dialog-foot {
+  flex-wrap: wrap;
+}
+
 /* Dialogs */
 
 .scrim {

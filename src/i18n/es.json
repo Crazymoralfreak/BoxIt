@@ -87,6 +87,8 @@
       "extract": "Crearlos si se quedan dentro de la carpeta",
       "ask": "Preguntar por cada uno"
     },
+    "sequential": "En este formato, los archivos se extraen uno tras otro.",
+    "blocks": "Los bloques independientes se extraen en paralelo. El número de hilos depende de la estructura del archivo comprimido y de la memoria disponible.",
     "start": "Extraer"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "Diccionario",
     "dictionaryAuto": "Según el nivel de compresión",
     "threads": "Hilos",
-    "threadsAuto": "Todos ({count})",
+    "threadsAuto": "Automático (hasta {count})",
     "solid": "Comprimir los archivos juntos: un archivo más pequeño, acceso más lento a un solo archivo",
     "volume": "Dividir en volúmenes",
     "volumeNone": "No dividir",
@@ -149,6 +151,16 @@
     "title": "Operaciones",
     "empty": "No hay operaciones",
     "clear": "Quitar las terminadas",
+    "background": "Pasar a segundo plano",
+    "details": "Detalles",
+    "preparing": "Preparando…",
+    "finalizing": "Finalizando la escritura…",
+    "elapsed": "Tiempo transcurrido",
+    "remaining": "Tiempo restante",
+    "processed": "Procesado",
+    "currentFile": "Archivo actual",
+    "moreActive": "Otras operaciones en curso: {count}",
+    "rate": "Velocidad",
     "kind": {
       "extract": "Extracción",
       "create": "Creación",
@@ -242,6 +254,9 @@
     "extractHere": "Extraer aquí",
     "extractTo": "Extraer en una carpeta",
     "add": "Añadir a un archivo",
+    "addDialog": "Añadir a un archivo…",
+    "addZip": "Comprimir en ZIP",
+    "add7z": "Comprimir en 7z",
     "email": "Comprimir y enviar"
   },
   "files": {

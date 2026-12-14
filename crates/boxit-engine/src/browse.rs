@@ -112,6 +112,7 @@ pub struct Info {
     /// Bytes of content, as far as the archive tells before it is unpacked.
     pub bytes: u64,
     pub solid: bool,
+    pub parallel: bool,
     pub encrypted: bool,
 }
 
@@ -285,6 +286,7 @@ impl Index {
             folders,
             bytes,
             solid,
+            parallel,
             encrypted,
         } = listing;
         // The root is put in by hand: it is the one node that is not among
@@ -352,6 +354,7 @@ impl Index {
                 folders,
                 bytes,
                 solid,
+                parallel,
                 encrypted,
             },
             entries,
@@ -571,6 +574,7 @@ mod tests {
             entries,
             comment: None,
             solid: false,
+            parallel: true,
             encrypted: false,
         }
     }

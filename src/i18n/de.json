@@ -87,6 +87,8 @@
       "extract": "Anlegen, wenn sie im Ordner bleiben",
       "ask": "Jeden einzeln fragen"
     },
+    "sequential": "Bei diesem Format werden die Dateien nacheinander entpackt.",
+    "blocks": "Unabhängige Blöcke werden parallel entpackt. Die Anzahl der Threads hängt vom Aufbau des Archivs und vom verfügbaren Arbeitsspeicher ab.",
     "start": "Entpacken"
   },
   "create": {
@@ -110,7 +112,7 @@
     "dictionary": "Wörterbuch",
     "dictionaryAuto": "Nach der Komprimierungsstufe",
     "threads": "Threads",
-    "threadsAuto": "Alle ({count})",
+    "threadsAuto": "Automatisch (bis zu {count})",
     "solid": "Dateien gemeinsam komprimieren: kleineres Archiv, langsamerer Zugriff auf eine Datei",
     "volume": "In Volumen teilen",
     "volumeNone": "Nicht teilen",
@@ -149,6 +151,16 @@
     "title": "Vorgänge",
     "empty": "Keine Vorgänge",
     "clear": "Beendete entfernen",
+    "background": "Im Hintergrund ausführen",
+    "details": "Details",
+    "preparing": "Vorbereitung…",
+    "finalizing": "Schreibvorgang wird abgeschlossen…",
+    "elapsed": "Verstrichen",
+    "remaining": "Verbleibend",
+    "processed": "Verarbeitet",
+    "currentFile": "Aktuelle Datei",
+    "moreActive": "Weitere laufende Vorgänge: {count}",
+    "rate": "Geschwindigkeit",
     "kind": {
       "extract": "Entpacken",
       "create": "Erstellen",
@@ -242,6 +254,9 @@
     "extractHere": "Hier entpacken",
     "extractTo": "In einen Ordner entpacken",
     "add": "Zu einem Archiv hinzufügen",
+    "addDialog": "Zu einem Archiv hinzufügen…",
+    "addZip": "Als ZIP komprimieren",
+    "add7z": "Als 7z komprimieren",
     "email": "Komprimieren und senden"
   },
   "files": {

@@ -97,6 +97,8 @@ export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   /** Tells the core that the first frame is on the screen: the window may appear. */
   windowShow: () => invoke<void>("window_show"),
+  shellStart: () => invoke<{ sources: string[]; jobs: number[] }>("shell_start"),
+  showOperation: (id: number) => invoke<void>("show_operation", { id }),
   /** Files and folders BoxIt was started with; handed out once. */
   openedFiles: () => invoke<string[]>("opened_files"),
   settingsGet: () => invoke<Settings>("settings_get"),
@@ -125,8 +127,8 @@ export const api = {
   extractDestination: (id: number, place: ExtractPlace, chosen: string) =>
     invoke<string>("extract_destination", { id, place, chosen }),
   /** Queues an extraction of rows of the folder `base`; no rows stand for the whole folder. */
-  extractStart: (id: number, base: number, rows: number[], destination: string, options: ExtractOptions) =>
-    invoke<number>("extract_start", { id, base, rows, destination, options }),
+  extractStart: (id: number, base: number, rows: number[], destination: string, options: ExtractOptions, threads = 0) =>
+    invoke<number>("extract_start", { id, base, rows, destination, options, threads }),
   testStart: (id: number, base: number, rows: number[], sums = false) =>
     invoke<number>("test_start", { id, base, rows, sums }),
   repairStart: (id: number, destination: string, overwrite: boolean) =>

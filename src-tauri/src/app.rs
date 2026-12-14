@@ -11,17 +11,19 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::window::{ProgressBarState, ProgressBarStatus};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use boxit_core::{Control, Error, Result};
 use boxit_engine::fsx::{self, Existing};
 use boxit_engine::jobs::{JobInfo, JobState};
 use boxit_engine::{text, Engine, Settings};
 
+use crate::shell_run::{Request, Started};
 use crate::update::Tracker;
 
 /// Label of the main window in `tauri.conf.json`.
 pub const MAIN_WINDOW: &str = "main";
+pub const COMPACT_SIZE: (f64, f64) = (500.0, 352.0);
 
 /// The window is created hidden and shown by the interface after its first
 /// paint, so it never flashes an empty page. Should the interface fail to
@@ -37,6 +39,7 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     pub version: String,
+    pub cores: usize,
     pub data_dir: String,
     /// Settings and logs are kept next to the program.
     pub portable: bool,
@@ -93,6 +96,9 @@ pub struct Core {
     app: AppHandle,
     pub engine: Arc<Engine>,
     shown: AtomicBool,
+    main_requested: AtomicBool,
+    /// Present until destruction, even after the webview takes its request.
+    operations: Mutex<HashMap<String, Option<Request>>>,
     /// When the process started, for the time the window took to appear.
     started: Instant,
     /// Archives whose lists are being read, by the number the interface
@@ -142,6 +148,7 @@ impl Core {
     pub fn info(&self) -> AppInfo {
         AppInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            cores: boxit_engine::budget::available_threads(),
             data_dir: self.engine.paths.root.display().to_string(),
             portable: self.engine.paths.portable,
             system_language: text::system_language().to_owned(),
@@ -155,6 +162,9 @@ impl Core {
 
     /// Shows the main window and brings it to the front.
     pub fn show_window(&self) {
+        if !self.main_requested.load(Ordering::Acquire) {
+            return;
+        }
         if !self.shown.swap(true, Ordering::Relaxed) {
             // The cold start: from the start of the process to a window
             // with its content on the screen.
@@ -163,11 +173,67 @@ impl Core {
                 "the window is shown"
             );
         }
-        if let Some(window) = self.app.get_webview_window(MAIN_WINDOW) {
+        self.focus(MAIN_WINDOW);
+    }
+
+    pub fn focus(&self, label: &str) {
+        if let Some(window) = self.app.get_webview_window(label) {
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
         }
+    }
+
+    fn launch(self: &Arc<Self>, request: Request) {
+        let label = format!("operation-{}", fsx::unique_suffix());
+        let size = if request.dialog() {
+            (660.0, 610.0)
+        } else {
+            COMPACT_SIZE
+        };
+        let title = if request.dialog() {
+            format!("{} — BoxIt", text::text(&self.lang(), "shell.add", &[]))
+        } else {
+            String::from("BoxIt")
+        };
+        lock(&self.operations).insert(label.clone(), Some(request));
+        let core = Arc::clone(self);
+        // WebView2 must not be created inside the single-instance callback.
+        thread::spawn(move || {
+            let built =
+                WebviewWindowBuilder::new(&core.app, &label, WebviewUrl::App("index.html".into()))
+                    .title(title)
+                    .inner_size(size.0, size.1)
+                    .min_inner_size(400.0, 300.0)
+                    .center()
+                    .visible(false)
+                    .build();
+            match built {
+                Ok(window) => {
+                    thread::sleep(SHOW_FALLBACK);
+                    if lock(&core.operations)
+                        .get(&label)
+                        .is_some_and(Option::is_some)
+                    {
+                        let _ = window.show();
+                    }
+                }
+                Err(error) => {
+                    tracing::error!("could not open the operation window: {error}");
+                    lock(&core.operations).remove(&label);
+                    core.main_requested.store(true, Ordering::Release);
+                    core.show_window();
+                }
+            }
+        });
+    }
+
+    pub fn start_operation(&self, label: &str) -> Result<Started> {
+        let request = lock(&self.operations)
+            .get_mut(label)
+            .and_then(Option::take)
+            .ok_or_else(|| Error::new("shellFailed"))?;
+        self.admit(|| request.start(&self.engine, label))?
     }
 
     /// Starts watching the reading of a list under the number `token`.
@@ -239,6 +305,13 @@ fn watch_jobs(app: &AppHandle, engine: &Arc<Engine>) {
     engine.jobs.set_listener(Arc::new(move |info: &JobInfo| {
         let _ = app.emit("jobs:changed", info);
         let taskbar = Taskbar::of(info);
+        if let Some(label) = &info.owner {
+            if let Some(window) = app.get_webview_window(label) {
+                if info.state != JobState::Queued {
+                    let _ = window.set_progress_bar(taskbar.state());
+                }
+            }
+        }
         let busy = owner.upgrade().is_some_and(|engine| engine.jobs.is_busy());
         if taskbar == Taskbar::Idle && busy {
             // Another operation is at work or waits its turn: its own
@@ -256,7 +329,13 @@ fn watch_jobs(app: &AppHandle, engine: &Arc<Engine>) {
 }
 
 /// Builds the core and puts it into the app state. Called once, from `setup`.
-pub fn setup(app: &AppHandle, engine: Arc<Engine>, started: Instant, opened: Vec<String>) {
+pub fn setup(
+    app: &AppHandle,
+    engine: Arc<Engine>,
+    started: Instant,
+    opened: Vec<String>,
+    request: Option<Request>,
+) {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         data = %engine.paths.root.display(),
@@ -268,6 +347,8 @@ pub fn setup(app: &AppHandle, engine: Arc<Engine>, started: Instant, opened: Vec
         app: app.clone(),
         engine,
         shown: AtomicBool::new(false),
+        main_requested: AtomicBool::new(request.is_none()),
+        operations: Mutex::new(HashMap::new()),
         started,
         opening: Mutex::new(HashMap::new()),
         preview: Mutex::new(Control::new()),
@@ -276,6 +357,10 @@ pub fn setup(app: &AppHandle, engine: Arc<Engine>, started: Instant, opened: Vec
         installing: Mutex::new(false),
     });
     app.manage(core.clone());
+    if let Some(request) = request {
+        core.launch(request);
+        return;
+    }
     thread::spawn(move || {
         thread::sleep(SHOW_FALLBACK);
         if !core.shown.load(Ordering::Relaxed) {
@@ -285,17 +370,75 @@ pub fn setup(app: &AppHandle, engine: Arc<Engine>, started: Instant, opened: Vec
     });
 }
 
-/// A second copy of BoxIt was started: the running one comes to the front
-/// and opens what the second one was started with.
-pub fn second_instance(app: &AppHandle, arguments: &[String], folder: &str) {
-    let Some(core) = app.try_state::<Arc<Core>>() else {
-        return;
-    };
-    core.show_window();
+/// A second launch can reach the plugin before `setup` has installed Core.
+#[derive(Default)]
+pub struct Launches(Mutex<Vec<(Vec<String>, String)>>);
+
+impl Launches {
+    pub fn receive(&self, app: &AppHandle, args: Vec<String>, folder: String) {
+        let mut early = lock(&self.0);
+        if app.try_state::<Arc<Core>>().is_none() {
+            early.push((args, folder));
+            return;
+        }
+        drop(early);
+        second_instance(app, &args, &folder);
+    }
+
+    pub fn ready(&self, app: &AppHandle) {
+        let early = std::mem::take(&mut *lock(&self.0));
+        for (args, folder) in early {
+            second_instance(app, &args, &folder);
+        }
+    }
+}
+
+fn second_instance(app: &AppHandle, arguments: &[String], folder: &str) {
+    let core = app.state::<Arc<Core>>();
     let folder = Some(Path::new(folder)).filter(|folder| !folder.as_os_str().is_empty());
-    let paths = paths_among(arguments.iter().map(OsString::from), folder);
+    let args: Vec<_> = arguments.iter().map(OsString::from).collect();
+    if let Some(request) = Request::parse(&args, folder) {
+        core.launch(request);
+        return;
+    }
+    core.main_requested.store(true, Ordering::Release);
+    core.show_window();
+    let paths = paths_among(args, folder);
     if !paths.is_empty() {
         let _ = app.emit("open:files", &paths);
+    }
+}
+
+pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
+    let Some(core) = window.try_state::<Arc<Core>>() else {
+        return;
+    };
+    let label = window.label();
+    match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let owns_work = core.engine.jobs.list().iter().any(|job| {
+                job.owner.as_deref().unwrap_or(MAIN_WINDOW) == label && !job.state.is_finished()
+            });
+            if owns_work {
+                api.prevent_close();
+                let _ = window.minimize();
+            } else if label == MAIN_WINDOW && !lock(&core.operations).is_empty() {
+                api.prevent_close();
+                core.main_requested.store(false, Ordering::Release);
+                let _ = window.hide();
+            }
+        }
+        WindowEvent::Destroyed if label.starts_with("operation-") => {
+            let last = {
+                let mut operations = lock(&core.operations);
+                operations.remove(label);
+                operations.is_empty()
+            };
+            if last && !core.main_requested.load(Ordering::Acquire) && !core.engine.jobs.is_busy() {
+                core.app.exit(0);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -340,6 +483,7 @@ mod tests {
     fn the_taskbar_follows_the_operation() {
         let info = |state, done, total: Option<u64>| JobInfo {
             id: 1,
+            owner: None,
             kind: boxit_engine::jobs::JobKind::Extract,
             archive: String::new(),
             target: None,
@@ -349,6 +493,11 @@ mod tests {
             entries_done: 0,
             entries_total: None,
             current: String::new(),
+            file_bytes_done: 0,
+            file_bytes_total: None,
+            active_files: 0,
+            elapsed_seconds: 0,
+            finalizing: false,
             speed: None,
             eta_seconds: None,
             question: None,

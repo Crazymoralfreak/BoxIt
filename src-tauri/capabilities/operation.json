@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "operation",
+  "description": "Explorer operation windows listen for progress and may minimize or close themselves.",
+  "windows": ["operation-*"],
+  "permissions": ["core:event:default", "core:window:allow-minimize", "core:window:allow-close"]
+}

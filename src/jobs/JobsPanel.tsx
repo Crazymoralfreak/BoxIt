@@ -82,7 +82,12 @@ function placeOf(job: JobInfo): string | null {
   }
 }
 
-function JobLine({ job, onReveal }: { job: JobInfo; onReveal: (path: string) => void }) {
+interface Actions {
+  onReveal: (path: string) => void;
+  onDetails: (job: JobInfo) => void;
+}
+
+function JobLine({ job, onReveal, onDetails }: Actions & { job: JobInfo }) {
   const translator = useT();
   const { t, td } = translator;
   const format = useFormat();
@@ -125,7 +130,12 @@ function JobLine({ job, onReveal }: { job: JobInfo; onReveal: (path: string) => 
         </span>
         <span className="job-state dim">{td(`jobs.state.${job.state}`)}</span>
         <span className="job-actions">
-          {(job.state === "running" || job.state === "paused") && (
+          {!finished && (job.kind === "create" || job.kind === "extract") && (
+            <button type="button" className="ghost" onClick={() => onDetails(job)}>
+              {t("jobs.details")}
+            </button>
+          )}
+          {((!job.finalizing && job.state === "running") || job.state === "paused") && (
             <button
               type="button"
               className="ghost square"
@@ -135,7 +145,7 @@ function JobLine({ job, onReveal }: { job: JobInfo; onReveal: (path: string) => 
               <Icon name={job.state === "running" ? "pause" : "play"} />
             </button>
           )}
-          {!finished && (
+          {!finished && (!job.finalizing || job.state === "paused") && (
             <button
               type="button"
               className="ghost square"
@@ -219,13 +229,13 @@ export default function JobsPanel({
   onClose,
   onCleared,
   onReveal,
-}: {
+  onDetails,
+}: Actions & {
   /** The jobs in the order they were added. */
   jobs: JobInfo[];
   onClose: () => void;
   /** The finished jobs were forgotten: the list is to be read again. */
   onCleared: () => void;
-  onReveal: (path: string) => void;
 }) {
   const { t } = useT();
   const anyFinished = jobs.some((job) => isFinished(job.state));
@@ -251,7 +261,7 @@ export default function JobsPanel({
         <ul className="jobs-list">
           {/* The latest on top: that is the one just started. */}
           {[...jobs].reverse().map((job) => (
-            <JobLine key={job.id} job={job} onReveal={onReveal} />
+            <JobLine key={job.id} job={job} onReveal={onReveal} onDetails={onDetails} />
           ))}
         </ul>
       )}

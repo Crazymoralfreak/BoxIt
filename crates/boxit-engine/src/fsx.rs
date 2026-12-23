@@ -361,19 +361,25 @@ pub fn remove_any(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) fn plant_test_link(target: &Path, link: &Path, to_folder: bool) -> bool {
     let shown = target.to_string_lossy();
-    if symlink(&shown, link, to_folder).is_ok() {
-        return true;
+    #[cfg(not(windows))]
+    {
+        symlink(&shown, link, to_folder).is_ok()
     }
     #[cfg(windows)]
-    if to_folder {
-        return std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .status()
-            .is_ok_and(|status| status.success());
+    {
+        if symlink(&shown, link, to_folder).is_ok() {
+            return true;
+        }
+        if to_folder {
+            return std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .is_ok_and(|status| status.success());
+        }
+        false
     }
-    false
 }
 
 #[cfg(test)]

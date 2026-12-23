@@ -2758,7 +2758,7 @@ mod tests {
         stopped.control.cancel();
         let mut state = blank(&stopped, &passwords);
         assert_eq!(state.data(b"abc"), STOP);
-        let name: Vec<WCHAR> = "next.rar\0".encode_utf16().collect();
+        let name: Vec<WCHAR> = units("next.rar").chain([0]).collect();
         assert_eq!(state.volume(&name, true), STOP);
         assert_eq!(state.volume(&name, false), STOP);
         assert_eq!(state.failure.as_ref().unwrap().code, "volumeMissing");
@@ -2794,7 +2794,7 @@ mod tests {
         let mut wide = [0 as WCHAR; 16];
         let first = wide.as_mut_ptr() as LPARAM;
         assert_eq!(callback(UCM_NEEDPASSWORDW, user, first, 16), GO);
-        let volume: Vec<WCHAR> = "part2.rar\0".encode_utf16().collect();
+        let volume: Vec<WCHAR> = units("part2.rar").chain([0]).collect();
         assert_eq!(
             callback(
                 UCM_CHANGEVOLUMEW,

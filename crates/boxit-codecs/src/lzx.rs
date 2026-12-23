@@ -969,6 +969,7 @@ pub(crate) mod tests {
         assert_eq!(code[13..17], (5000i32 - 105).to_le_bytes());
         // Too close to the end to be a call.
         assert_eq!(code[26..30], 7i32.to_le_bytes());
+        restore_calls(&mut [0u8; 8], 0, 100);
     }
 
     #[test]
@@ -1002,6 +1003,8 @@ pub(crate) mod tests {
         let mut piece = vec![0; FRAME];
         let cut = &frames[0][..frames[0].len() / 2];
         assert!(lzx.decode(cut, &mut piece).is_err());
+        let mut lzx = Lzx::cabinet(15).unwrap();
+        assert!(lzx.decode(&frames[0][..2], &mut piece).is_err());
         // More is asked for than a frame holds.
         let mut lzx = Lzx::cabinet(15).unwrap();
         assert!(lzx.decode(&frames[0], &mut vec![0; FRAME + 1]).is_err());
@@ -1049,6 +1052,25 @@ pub(crate) mod tests {
         // Nothing at all.
         let mut lzx = Lzx::cabinet(15).unwrap();
         assert!(lzx.decode(&[], &mut [0; 300]).is_err());
+        // A header that takes bits the frame does not have.
+        for cut in 1..frames[0].len() {
+            let mut lzx = Lzx::cabinet(15).unwrap();
+            let _ = lzx.decode(&frames[0][..cut], &mut piece);
+        }
+        // A length that is not a change of the length before it.
+        let mut writer = Writer::new();
+        writer.put(0, 1);
+        writer.put(u32::from(VERBATIM), 3);
+        writer.put(300, 24);
+        for _ in 0..PRETREE_SYMBOLS {
+            writer.put(5, 4);
+        }
+        writer.put(19, 5);
+        writer.put(0, 1);
+        writer.put(18, 5);
+        writer.pad(false);
+        let mut lzx = Lzx::cabinet(15).unwrap();
+        assert!(lzx.decode(&writer.bytes, &mut [0; 300]).is_err());
     }
 
     proptest! {

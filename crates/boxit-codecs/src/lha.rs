@@ -395,6 +395,13 @@ pub(crate) mod tests {
         bytes
     }
 
+    fn recrc(header: &mut [u8]) {
+        let length = usize::from(u16::from_le_bytes(header[..2].try_into().unwrap()));
+        header[length - 4..length - 2].copy_from_slice(&[0, 0]);
+        let crc = crc16(&header[..length]);
+        header[length - 4..length - 2].copy_from_slice(&crc.to_le_bytes());
+    }
+
     fn read(bytes: Vec<u8>, options: OpenOptions) -> Result<Vec<(Entry, Vec<u8>)>> {
         let ctx = OpContext::silent();
         let mut reader = LhaReader::new(Source::memory("a.lzh", bytes), options);
@@ -422,6 +429,12 @@ pub(crate) mod tests {
             level0(b"DOCS\\NOTES.TXT", b"notes"),
             level0(b"EMPTY.BIN", b""),
         ]);
+        let reader = LhaReader::new(
+            Source::memory("a.lzh", bytes.clone()),
+            OpenOptions::default(),
+        );
+        let caps = reader.capabilities();
+        assert!(caps.has_index && !caps.solid && !caps.parallel && !caps.random_access);
         let got = read(bytes, OpenOptions::default()).unwrap();
         let summary: Vec<_> = got
             .iter()
@@ -581,5 +594,89 @@ pub(crate) mod tests {
         let error = read(method);
         assert_eq!(error.code, "unsupportedMethod");
         assert_eq!(error.params["method"], "lh9");
+    }
+
+    #[test]
+    fn unix_headers_without_a_time_or_a_slash_are_read() {
+        let mut unix = level0(b"MODE.TXT", b"x");
+        let header = unix[0] as usize;
+        let data_at = 2 + header;
+        let mut extra = vec![0u8; 8];
+        extra[0] = OS_UNIX;
+        extra[6..8].copy_from_slice(&0o100_644u16.to_le_bytes());
+        unix[0] = (header + extra.len()) as u8;
+        unix.splice(data_at..data_at, extra);
+        let sum = unix[2..2 + unix[0] as usize]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        unix[1] = sum;
+        let got = read(archive(&[unix]), OpenOptions::default()).unwrap();
+        assert_eq!(got[0].0.meta.unix_mode, Some(0o644));
+
+        let mut folder = level2(&[b"docs"], b"note.md", 0o100_644, b"-lh0-", b"n");
+        if let Some(at) = folder.windows(5).position(|window| window == b"docs\xff") {
+            folder[at + 4] = b's';
+            recrc(&mut folder);
+        }
+        let got = read(archive(&[folder]), OpenOptions::default()).unwrap();
+        assert_eq!(got[0].0.meta.path, "docss/note.md");
+
+        let link = level2(&[], b"alias", 0o120_777, b"-lhd-", b"");
+        let got = read(archive(&[link]), OpenOptions::default()).unwrap();
+        assert_eq!(got[0].0.meta.kind, EntryKind::Symlink);
+        assert_eq!(got[0].0.meta.link_target, None);
+
+        let mut undated = level0(b"OLD.TXT", b"x");
+        undated[15..19].fill(0);
+        let sum = undated[2..2 + undated[0] as usize]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        undated[1] = sum;
+        let _ = read(archive(&[undated]), OpenOptions::default());
+
+        let mut folder = level2(&[b"docs"], b"note.md", 0o100_644, b"-lh0-", b"n");
+        if let Some(at) = folder.windows(5).position(|window| window == b"docs\xff") {
+            folder.remove(at + 4);
+            let extra = u16::from_le_bytes(folder[at - 3..at - 1].try_into().unwrap()) - 1;
+            folder[at - 3..at - 1].copy_from_slice(&extra.to_le_bytes());
+            let length = u16::from_le_bytes(folder[..2].try_into().unwrap()) - 1;
+            folder[..2].copy_from_slice(&length.to_le_bytes());
+            recrc(&mut folder);
+        }
+        let got = read(archive(&[folder]), OpenOptions::default()).unwrap();
+        assert_eq!(got[0].0.meta.path, "docs/note.md");
+    }
+
+    #[test]
+    fn a_list_that_no_longer_matches_the_file_is_archive_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("two.lzh");
+        std::fs::write(
+            &path,
+            archive(&[
+                level0(b"ONE.TXT", &[b'a'; 200]),
+                level0(b"TWO.TXT", &[b'b'; 200]),
+            ]),
+        )
+        .unwrap();
+        let ctx = OpContext::silent();
+        let mut reader = LhaReader::new(
+            Source::open(&path).unwrap().without_mapping(),
+            OpenOptions::default(),
+        );
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 2);
+        std::fs::write(
+            &path,
+            archive(&[
+                level0(b"ONE.TXT", b"one"),
+                level0(b"TWO.TXT", b"two"),
+                level0(b"THREE.TXT", b"three"),
+            ]),
+        )
+        .unwrap();
+        let error = reader
+            .extract(&Selection::All, &Collector::default(), &ctx)
+            .unwrap_err();
+        assert_eq!(error.code, "archiveChanged");
     }
 }

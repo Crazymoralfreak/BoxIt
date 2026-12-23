@@ -322,10 +322,10 @@ mod tests {
         bytes.extend(4u64.to_le_bytes());
         bytes.push(4);
         bytes.extend(0u32.to_le_bytes());
-        match Index::parse(&bytes, HEADER + 4, &ctx) {
-            Err(error) => assert_eq!(error.code, "unsupportedMethod"),
-            Ok(_) => panic!("expected unsupported method"),
-        }
+        assert_eq!(
+            Index::parse(&bytes, HEADER + 4, &ctx).err().unwrap().code,
+            "unsupportedMethod"
+        );
 
         let mut bytes = Vec::new();
         bytes.extend(0u32.to_le_bytes());
@@ -350,10 +350,10 @@ mod tests {
         bytes.extend(99u16.to_le_bytes());
         bytes.extend([0u8; 20]);
         let wrong = Source::memory("a.boxit", bytes);
-        match Index::load(&wrong, &ctx) {
-            Err(error) => assert_eq!(error.code, "unsupportedFormat"),
-            Ok(_) => panic!("expected unsupported format"),
-        }
+        assert_eq!(
+            Index::load(&wrong, &ctx).err().unwrap().code,
+            "unsupportedFormat"
+        );
 
         let mut bytes = Vec::new();
         bytes.extend(boxit_core::format::BOXIT_MAGIC);
@@ -424,10 +424,13 @@ mod tests {
 
         let mut bad = wrap(&index);
         bad[8] = 0;
-        match Index::load(&Source::memory("a.boxit", bad), &ctx) {
-            Err(error) => assert_eq!(error.code, "unsupportedFormat"),
-            Ok(_) => panic!("expected unsupported format"),
-        }
+        assert_eq!(
+            Index::load(&Source::memory("a.boxit", bad), &ctx)
+                .err()
+                .unwrap()
+                .code,
+            "unsupportedFormat"
+        );
         let mut bad = wrap(&index);
         let index_at = HEADER as usize;
         bad[index_at] ^= 0xFF;
@@ -435,10 +438,13 @@ mod tests {
 
         let mut tight = OpContext::silent();
         tight.budget.memory = 1;
-        match Index::load(&Source::memory("a.boxit", wrap(&index)), &tight) {
-            Err(error) => assert_eq!(error.code, "notEnoughMemory"),
-            Ok(_) => panic!("expected notEnoughMemory"),
-        }
+        assert_eq!(
+            Index::load(&Source::memory("a.boxit", wrap(&index)), &tight)
+                .err()
+                .unwrap()
+                .code,
+            "notEnoughMemory"
+        );
 
         let mut bytes = index.clone();
         bytes.push(1);
@@ -508,5 +514,15 @@ mod tests {
         stored.push(0);
         stored.extend(0u32.to_le_bytes());
         assert!(Index::parse(&stored, HEADER + 3, &ctx).is_err());
+
+        let mut long = Vec::new();
+        long.extend(0u32.to_le_bytes());
+        long.extend(1u32.to_le_bytes());
+        long.extend(0u64.to_le_bytes());
+        long.extend(0u64.to_le_bytes());
+        long.push(0);
+        long.push(0);
+        long.extend(((MAX_TEXT as u32) + 1).to_le_bytes());
+        assert!(Index::parse(&long, HEADER, &ctx).is_err());
     }
 }

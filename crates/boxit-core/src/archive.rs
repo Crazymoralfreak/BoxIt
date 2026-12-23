@@ -432,10 +432,15 @@ mod tests {
             fn extract(
                 &mut self,
                 _pick: &Selection,
-                _sink: &dyn EntrySink,
+                sink: &dyn EntrySink,
                 _ctx: &OpContext,
             ) -> Result<()> {
-                Ok(())
+                let entry = Entry {
+                    index: 0,
+                    meta: EntryMeta::file("a", 1),
+                    ..Entry::default()
+                };
+                sink.accept(&entry, &mut std::io::Cursor::new(b"x"))
             }
         }
 
@@ -498,9 +503,17 @@ mod tests {
             fn extract(
                 &mut self,
                 _pick: &Selection,
-                _sink: &dyn EntrySink,
+                sink: &dyn EntrySink,
                 _ctx: &OpContext,
             ) -> Result<()> {
+                for index in 0..3 {
+                    let entry = Entry {
+                        index,
+                        meta: EntryMeta::file(format!("{index}"), 1),
+                        ..Entry::default()
+                    };
+                    sink.accept(&entry, &mut std::io::Cursor::new(b"x"))?;
+                }
                 Ok(())
             }
         }

@@ -557,6 +557,20 @@ mod tests {
 
     #[test]
     fn the_slots_are_those_of_the_format() {
+        let (built_base, built_extra) = slots::<OFFSET_SLOTS>(
+            &[
+                9, 0, 9, 7, 10, 15, 15, 20, 20, 30, 33, 40, 42, 45, 60, 73, 80, 85, 95, 105, 6,
+            ],
+            0x7fff_ffff,
+        );
+        assert_eq!(built_base, OFFSETS.0);
+        assert_eq!(built_extra, OFFSETS.1);
+        let (length_base, length_extra) = slots::<LENGTH_SLOTS>(
+            &[27, 4, 6, 4, 5, 2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1],
+            0x4001_08ab,
+        );
+        assert_eq!(length_base, LENGTHS.0);
+        assert_eq!(length_extra, LENGTHS.1);
         let (base, extra) = OFFSETS;
         assert_eq!(base[..10], [1, 2, 3, 4, 5, 6, 7, 8, 9, 13]);
         assert_eq!(extra[..10], [0, 0, 0, 0, 0, 0, 0, 0, 2, 2]);

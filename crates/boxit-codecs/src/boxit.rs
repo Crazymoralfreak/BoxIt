@@ -396,7 +396,7 @@ impl ArchiveReader for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use boxit_core::{ArchiveFormat, CreateOptions, EntryMeta, Method, OpContext};
+    use boxit_core::{ArchiveFormat, Budget, CreateOptions, EntryMeta, Method, OpContext};
     use std::io::Cursor;
 
     #[test]
@@ -411,27 +411,33 @@ mod tests {
 
         options.method = Some(Method::Hybrid);
         options.comment = Some(String::from("note"));
-        match Writer::new(Cursor::new(Vec::new()), &options, budget) {
-            Err(error) => assert_eq!(error.code, "cannotCreate"),
-            Ok(_) => panic!("expected cannotCreate"),
-        }
+        assert_eq!(
+            Writer::new(Cursor::new(Vec::new()), &options, budget)
+                .err()
+                .unwrap()
+                .code,
+            "cannotCreate"
+        );
 
         options.comment = None;
         options.encrypt_names = true;
-        match Writer::new(Cursor::new(Vec::new()), &options, budget) {
-            Err(error) => assert_eq!(error.code, "cannotCreate"),
-            Ok(_) => panic!("expected cannotCreate"),
-        }
+        assert_eq!(
+            Writer::new(Cursor::new(Vec::new()), &options, budget)
+                .err()
+                .unwrap()
+                .code,
+            "cannotCreate"
+        );
 
         options.encrypt_names = false;
         let mut writer = Writer::new(Cursor::new(Vec::new()), &options, budget).unwrap();
         let ctx = OpContext::silent();
         let mut data = Cursor::new(b"abc");
         let mut meta = EntryMeta::file("a.txt", 2);
-        match writer.add(&meta, &mut data, &ctx) {
-            Err(error) => assert_eq!(error.code, "damagedEntry"),
-            Ok(()) => panic!("expected damagedEntry"),
-        }
+        assert_eq!(
+            writer.add(&meta, &mut data, &ctx).unwrap_err().code,
+            "damagedEntry"
+        );
         meta = EntryMeta::file("a.txt", 3);
         data = Cursor::new(b"abc");
         writer.add(&meta, &mut data, &ctx).unwrap();
@@ -464,10 +470,46 @@ mod tests {
             threads: 2,
             memory: 1,
         };
-        match Workers::new(tiny) {
-            Err(error) => assert_eq!(error.code, "notEnoughMemory"),
-            Ok(_) => panic!("expected notEnoughMemory"),
-        }
+        assert_eq!(Workers::new(tiny).err().unwrap().code, "notEnoughMemory");
+        let options = CreateOptions::new(ArchiveFormat::BoxIt);
+        let mut writer = Writer::new(
+            Cursor::new(Vec::new()),
+            &options,
+            Budget {
+                threads: 2,
+                memory: 64 << 20,
+            },
+        )
+        .unwrap();
+        let empty = OpContext::silent();
+        let none = Budget {
+            threads: 1,
+            memory: 0,
+        };
+        let starved = OpContext {
+            budget: none,
+            ..OpContext::silent()
+        };
+        assert_eq!(
+            writer
+                .add(&EntryMeta::file("a", 1), &mut &b"z"[..], &starved)
+                .unwrap_err()
+                .code,
+            "notEnoughMemory"
+        );
+        writer
+            .add(&EntryMeta::file("b", 1), &mut &b"z"[..], &empty)
+            .unwrap();
+        let fewer = OpContext {
+            budget: Budget {
+                threads: 1,
+                memory: 64 << 20,
+            },
+            ..OpContext::silent()
+        };
+        writer
+            .add(&EntryMeta::file("c", 1), &mut &b"z"[..], &fewer)
+            .unwrap();
         let budget = Budget {
             threads: 2,
             memory: 64 << 20,
@@ -479,10 +521,13 @@ mod tests {
                 .unwrap(),
             vec![2, 3]
         );
-        assert!(workers
-            .map(Vec::<u8>::new(), |_| Ok::<_, Error>(0))
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            workers
+                .map(Vec::<u8>::new(), |_| Ok::<_, Error>(0))
+                .unwrap()
+                .len(),
+            0
+        );
         let options = CreateOptions::new(ArchiveFormat::BoxIt);
         let mut writer = Writer::new(Cursor::new(Vec::new()), &options, budget).unwrap();
         let ctx = OpContext::silent();

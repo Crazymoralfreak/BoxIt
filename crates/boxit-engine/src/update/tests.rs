@@ -269,6 +269,50 @@ fn a_tar_gz_rename_repacks_and_a_missing_archive_is_named() {
 }
 
 #[test]
+fn a_rename_that_cannot_make_its_folder_or_take_its_place_is_named() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(
+        root.path(),
+        "notes.tar.gz",
+        CreateOptions::new(ArchiveFormat::TarGz),
+    );
+    let right = index_of(&archive, "set/docs/right.txt");
+    let mut under_file = std::collections::BTreeMap::new();
+    under_file.insert(right, String::from("set/note.txt/moved.txt"));
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive.clone(),
+            removed: std::collections::BTreeSet::default(),
+            renamed: under_file,
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert!(error.params.contains_key("path"), "{error}");
+
+    let mut onto_folder = std::collections::BTreeMap::new();
+    onto_folder.insert(right, String::from("set/docs"));
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive,
+            removed: std::collections::BTreeSet::default(),
+            renamed: onto_folder,
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert!(error.params.contains_key("path"), "{error}");
+}
+
+#[test]
 fn an_experimental_boxit_archive_cannot_be_rewritten() {
     let root = TempDir::new().unwrap();
     let archive = packed(
@@ -373,4 +417,120 @@ fn a_repack_folder_that_cannot_be_made_names_the_place() {
     )
     .unwrap_err();
     assert!(error.params.contains_key("path"), "{error}");
+}
+
+#[test]
+fn a_damaged_archive_and_a_cancelled_change_are_refused() {
+    let root = TempDir::new().unwrap();
+    let broken = root.path().join("broken.zip");
+    fs::write(&broken, b"not an archive").unwrap();
+    let error = update(
+        &UpdateRequest {
+            archive: broken.clone(),
+            destination: broken,
+            removed: [0].into(),
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_ne!(error.code, "notFound");
+
+    let archive = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let note = index_of(&archive, "set/note.txt");
+    let ctx = OpContext::silent();
+    ctx.control.cancel();
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive,
+            removed: [note].into(),
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &ctx,
+    )
+    .unwrap_err();
+    assert!(error.is_cancelled());
+}
+
+#[test]
+fn a_repack_renames_into_a_new_folder_and_skips_a_missing_index() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(
+        root.path(),
+        "notes.tar.gz",
+        CreateOptions::new(ArchiveFormat::TarGz),
+    );
+    let right = index_of(&archive, "set/docs/right.txt");
+    let mut renamed = std::collections::BTreeMap::new();
+    renamed.insert(right, String::from("set/moved/right.txt"));
+    renamed.insert(9_999, String::from("ghost.txt"));
+    let updated = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive.clone(),
+            removed: std::collections::BTreeSet::new(),
+            renamed,
+            added: Vec::new(),
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(updated.repacked);
+    assert!(names(&archive)
+        .iter()
+        .any(|name| name.ends_with("moved/right.txt")));
+}
+
+#[test]
+fn a_replacement_that_is_not_on_the_disk_is_named() {
+    let root = TempDir::new().unwrap();
+    let archive = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let note = index_of(&archive, "set/note.txt");
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive,
+            removed: std::collections::BTreeSet::new(),
+            renamed: std::collections::BTreeMap::new(),
+            added: Vec::new(),
+            replaced: vec![(note, root.path().join("missing.txt"))],
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "notFound");
+}
+
+#[test]
+fn a_damaged_archive_is_not_updated() {
+    let root = TempDir::new().unwrap();
+    let archive = root.path().join("broken.bin");
+    fs::write(&archive, b"this is not an archive").unwrap();
+    let extra = root.path().join("extra.txt");
+    fs::write(&extra, "more").unwrap();
+    let error = update(
+        &UpdateRequest {
+            archive: archive.clone(),
+            destination: archive,
+            removed: std::collections::BTreeSet::new(),
+            renamed: std::collections::BTreeMap::new(),
+            added: vec![extra],
+            replaced: Vec::new(),
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_ne!(error.code, "notFound");
+    assert_ne!(error.code, "accessDenied");
 }

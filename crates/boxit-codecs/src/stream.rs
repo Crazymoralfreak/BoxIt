@@ -563,4 +563,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_short_or_unmarked_lz4_frame_is_told_apart() {
+        let packed = pack(Stream::Lz4, b"hello", &settings(Level::Normal, 1));
+        assert!(unpack(Stream::Lz4, &packed[..packed.len().min(8)]).is_err());
+        let mut unmarked = packed.clone();
+        unmarked[..4].copy_from_slice(b"XXXX");
+        let _ = unpack(Stream::Lz4, &unmarked);
+        let legacy = [0u8; 12];
+        let _ = unpack(Stream::Lz4, &legacy);
+
+        let mut tail = Tail {
+            inner: std::io::empty(),
+            head: [0; 5],
+            last: [0; 8],
+            count: 0,
+        };
+        assert!(!tail.frame_ended());
+        tail.head = *b"XXXXX";
+        tail.count = 12;
+        assert!(tail.frame_ended());
+    }
 }

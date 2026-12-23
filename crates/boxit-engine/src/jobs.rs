@@ -907,10 +907,22 @@ mod tests {
             ctx.progress.entry("a");
             ctx.progress.advance(10);
             ctx.checkpoint()?;
+            thread::sleep(Duration::from_millis(40));
             ctx.progress.entry("b");
             ctx.progress.advance(10);
             Ok(json!({ "files": 2 }))
         });
+        // The listener runs on the job thread. Collect notices while the
+        // job is still at work, then wait for it to finish.
+        let mut states = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            states.extend(receiver.try_iter());
+            if states.last() == Some(&JobState::Done) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         let info = jobs.wait(id).unwrap();
         assert_eq!(info.state, JobState::Done);
         assert_eq!(info.owner, None);
@@ -921,17 +933,6 @@ mod tests {
         assert_eq!(info.result, Some(json!({ "files": 2 })));
         assert_eq!((info.speed, info.eta_seconds), (None, None));
         assert!(!jobs.is_busy());
-        // The listener runs on the job thread. The last notice can arrive
-        // a moment after the job is already done.
-        let mut states = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            states.extend(receiver.try_iter());
-            if states.last() == Some(&JobState::Done) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
         assert_eq!(states.first(), Some(&JobState::Queued));
         assert!(states.contains(&JobState::Running));
         assert_eq!(states.last(), Some(&JobState::Done));
@@ -1091,7 +1092,7 @@ mod tests {
             let mut file = FileProgress::new(ticket.as_ref(), "partial", Some(10));
             file.advance(3);
             let _ = started.send(());
-            for _ in 0..100_000 {
+            for _ in 0..400 {
                 ticket.control().checkpoint()?;
                 counter.fetch_add(1, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(2));
@@ -1115,14 +1116,32 @@ mod tests {
         while steps.load(Ordering::SeqCst) <= after + 1 {
             thread::sleep(Duration::from_millis(2));
         }
-        // Cancelling wakes a paused job as well.
+        let info = jobs.wait(id).unwrap();
+        assert_eq!(info.state, JobState::Done);
+        assert_eq!((info.bytes_done, info.entries_done), (3, 0));
+        assert_eq!((info.active_files, info.file_bytes_total), (0, None));
+        assert!(!info.finalizing);
+    }
+
+    #[test]
+    fn cancelling_wakes_a_paused_job() {
+        let jobs = Jobs::new();
+        let (started, wait_started) = channel();
+        let id = jobs.spawn(JobKind::Test, "a.zip", None, move |ticket| {
+            let _ = started.send(());
+            loop {
+                ticket.control().checkpoint()?;
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        wait_started.recv().unwrap();
+        while jobs.get(id).unwrap().state != JobState::Running {
+            thread::sleep(Duration::from_millis(2));
+        }
         jobs.set_paused(id, true);
         jobs.cancel(id);
         let info = jobs.wait(id).unwrap();
         assert_eq!(info.state, JobState::Cancelled);
-        assert_eq!((info.bytes_done, info.entries_done), (3, 0));
-        assert_eq!((info.active_files, info.file_bytes_total), (0, None));
-        assert!(!info.finalizing);
     }
 
     #[test]
@@ -1152,6 +1171,7 @@ mod tests {
         });
 
         let asked = question(&jobs, id);
+        thread::sleep(Duration::from_millis(250));
         let Question::Password {
             id: first,
             entry,
@@ -1299,6 +1319,9 @@ mod tests {
             Ok(Value::Null)
         });
         let second = jobs.spawn(JobKind::Test, "b.zip", None, |_| Ok(Value::Null));
+        while jobs.get(first).unwrap().state != JobState::Running {
+            thread::sleep(Duration::from_millis(2));
+        }
         jobs.cancel_all();
         release.send(()).ok();
         assert!(matches!(

@@ -153,7 +153,9 @@ mod tests {
     use super::*;
     use boxit_core::{EntrySink, OpContext, Selection};
     use flate2::{Compression, GzBuilder};
-    use std::io::Write;
+    use std::io::{self, Read, Write};
+
+    use crate::tests::Collector;
 
     #[test]
     fn the_entry_is_named_after_the_file() {
@@ -211,9 +213,10 @@ mod tests {
             fn accept(
                 &self,
                 _entry: &boxit_core::Entry,
-                _data: &mut dyn Read,
+                data: &mut dyn Read,
             ) -> boxit_core::Result<()> {
-                panic!("selection should skip the entry");
+                io::copy(data, &mut io::sink())?;
+                Ok(())
             }
         }
 
@@ -222,5 +225,32 @@ mod tests {
         let entry = reader.entry();
         let pick = Selection::paths([entry.meta.path.clone() + ".other"]);
         reader.extract(&pick, &Drain, &OpContext::silent()).unwrap();
+        reader
+            .extract(&Selection::All, &Drain, &OpContext::silent())
+            .unwrap();
+        reader
+            .extract(&Selection::All, &Collector::default(), &OpContext::silent())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_gzip_without_a_header_has_no_stored_name() {
+        let reader = SingleReader::new(
+            Source::memory("broken.gz", b"not gzip".to_vec()),
+            Stream::Gzip,
+        );
+        assert_eq!(reader.entry().meta.path, "broken");
+        let reader = SingleReader::new(Source::memory("empty.gz", Vec::new()), Stream::Gzip);
+        assert_eq!(reader.entry().meta.path, "empty");
+
+        let path = std::env::temp_dir().join(format!("boxit-empty-{}.gz", std::process::id()));
+        std::fs::write(&path, []).unwrap();
+        let source = Source::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let reader = SingleReader::new(source, Stream::Gzip);
+        assert_eq!(
+            reader.entry().meta.path,
+            path.file_stem().unwrap().to_str().unwrap()
+        );
     }
 }

@@ -222,6 +222,13 @@ impl Source {
         self.size
     }
 
+    /// Reads the file through a handle, as when mapping is not possible.
+    #[cfg(test)]
+    pub(crate) fn without_mapping(mut self) -> Self {
+        self.map = None;
+        self
+    }
+
     /// The name of the archive, for messages and for telling `x.tar.gz`
     /// from `x.gz`: of the file, or of what its volumes make.
     pub fn name(&self) -> String {
@@ -521,6 +528,8 @@ mod tests {
         let source = Source::open(&path).unwrap();
         assert_eq!(source.size(), 0);
         assert_eq!(source.head(16).unwrap(), b"");
+        let mut reader = source.reader().unwrap();
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
     }
 
     #[test]

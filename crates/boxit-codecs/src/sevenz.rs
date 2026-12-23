@@ -1438,10 +1438,11 @@ impl<W: Write + Seek + Send> ArchiveWriter for SevenZCreator<W> {
 mod tests {
     use std::io::{self, Cursor, Read};
     use std::sync::mpsc;
+    use std::sync::Arc;
 
     use boxit_core::{
-        ArchiveFormat, ArchiveWriter, Budget, CreateOptions, EntryKind, EntryMeta, Item, Level,
-        Method, Password,
+        ArchiveFormat, ArchiveReader, ArchiveWriter, Budget, CreateOptions, EntryKind, EntryMeta,
+        EntrySink, Item, Level, Method, OpContext, Password, Progress, Selection,
     };
     use sevenz_rust2::{Archive, ArchiveEntry, Block, Coder};
 
@@ -1517,6 +1518,10 @@ mod tests {
             Some(Method::Zstd.name())
         );
         assert!(coder_name(&[0xEE, 0xFF]).unwrap().contains("EE"));
+        assert_eq!(
+            coder_name(EncoderMethod::ID_BCJ_X86).as_deref(),
+            EncoderMethod::by_id(EncoderMethod::ID_BCJ_X86).map(|method| method.name())
+        );
         assert_eq!(lzma2_dictionary(40), u64::from(u32::MAX));
         assert_eq!(lzma2_dictionary(24), 2u64 << (12 + 11));
         assert!(lzma2_dictionary(16) < lzma2_dictionary(24));
@@ -1570,6 +1575,8 @@ mod tests {
             coder_name(EncoderMethod::ID_BZIP2).as_deref(),
             Some(Method::Bzip2.name())
         );
+        assert_eq!(coder_name(&[0x99]).as_deref(), Some("[99]"));
+        assert!(coder_name(EncoderMethod::ID_AES256_SHA256).is_none());
         assert_eq!(
             convert(SzError::FileOpen(
                 io::ErrorKind::PermissionDenied.into(),
@@ -1623,10 +1630,10 @@ mod tests {
     fn plans_entries_and_pipes_cover_the_edges() {
         let mut options = CreateOptions::new(ArchiveFormat::SevenZ);
         options.method = Some(Method::Zstd);
-        match Recipe::new(&options) {
-            Err(error) => assert_eq!(error.code, "unsupportedMethod"),
-            Ok(_) => panic!("expected unsupportedMethod"),
-        }
+        assert_eq!(
+            Recipe::new(&options).err().unwrap().code,
+            "unsupportedMethod"
+        );
         options.password = Some(Password::new(""));
         options.encrypt_names = true;
         options.method = Some(Method::Store);
@@ -1793,6 +1800,30 @@ mod tests {
         )
         .is_ok());
 
+        let (tx, _rx) = mpsc::sync_channel(4);
+        pipe(
+            &mut Once {
+                kind: io::ErrorKind::Interrupted,
+                then: b"hi".to_vec(),
+                sent: false,
+            },
+            &tx,
+            &ctx,
+        )
+        .unwrap();
+        drop(tx);
+        let (tx, rx) = mpsc::sync_channel(4);
+        assert!(pipe(
+            &mut Once {
+                kind: io::ErrorKind::InvalidData,
+                then: Vec::new(),
+                sent: false,
+            },
+            &tx,
+            &ctx,
+        )
+        .is_err());
+        drop((tx, rx));
         let (tx, rx) = mpsc::sync_channel(4);
         pipe(&mut &b"hi"[..], &tx, &ctx).unwrap();
         drop(tx);
@@ -1888,5 +1919,501 @@ mod tests {
             )
             .unwrap();
         ArchiveWriter::finish(Box::new(creator)).unwrap();
+    }
+
+    struct Drain;
+
+    impl EntrySink for Drain {
+        fn accept(&self, _entry: &Entry, data: &mut dyn Read) -> Result<()> {
+            io::copy(data, &mut io::sink())?;
+            Ok(())
+        }
+    }
+
+    struct Stop;
+    impl EntrySink for Stop {
+        fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+            Err(Error::new("io"))
+        }
+    }
+
+    struct CancelOnEntry(boxit_core::Control);
+
+    impl Progress for CancelOnEntry {
+        fn entry(&self, _path: &str) {
+            self.0.cancel();
+        }
+    }
+
+    #[test]
+    fn folders_and_empty_files_are_extracted_without_a_block() {
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            solid: false,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let ctx = OpContext::silent();
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::directory("docs"), &mut io::empty(), &ctx)
+            .unwrap();
+        writer
+            .add(
+                &EntryMeta::file("docs/empty.txt", 0),
+                &mut io::empty(),
+                &ctx,
+            )
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("docs/a.txt", 2), &mut &b"hi"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut reader = SevenZReader::new(
+            Source::memory("mixed.7z", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+        let entries = reader.entries(&ctx).unwrap();
+        assert!(entries.iter().any(|entry| entry.meta.path == "docs"));
+        let first = entries
+            .iter()
+            .find(|entry| entry.meta.path == "docs/a.txt")
+            .unwrap()
+            .index;
+        let _ = reader.tied(first, &ctx).unwrap();
+        reader
+            .extract(&Selection::indexes(Vec::new()), &Drain, &ctx)
+            .unwrap();
+
+        let mut rewritten = Cursor::new(Vec::new());
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        let folder = entries
+            .iter()
+            .find(|entry| entry.meta.path == "docs")
+            .unwrap()
+            .index;
+        changes.renamed.insert(folder, String::from("moved"));
+        reader.rewrite(changes, &mut rewritten, &ctx).unwrap();
+        let empty = entries
+            .iter()
+            .find(|entry| entry.meta.path == "docs/empty.txt")
+            .unwrap()
+            .index;
+        let mut dropped = Cursor::new(Vec::new());
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(empty);
+        reader.rewrite(changes, &mut dropped, &ctx).unwrap();
+        let mut gone = Changes::none(ArchiveFormat::SevenZ);
+        for entry in &entries {
+            if entry.meta.is_file() {
+                gone.removed.insert(entry.index);
+            }
+        }
+        let mut empty_out = Cursor::new(Vec::new());
+        reader.rewrite(gone, &mut empty_out, &ctx).unwrap();
+        let mut again = SevenZReader::new(
+            Source::memory("moved.7z", rewritten.into_inner()),
+            OpenOptions::default(),
+        );
+        assert!(again
+            .entries(&ctx)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.meta.path == "moved"));
+    }
+
+    #[test]
+    fn a_file_too_large_for_a_wave_is_written_alone() {
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            solid: false,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut ctx = OpContext::silent();
+        ctx.budget.threads = 4;
+        ctx.budget.memory = 32 * 1024 * 1024;
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        let big = vec![3u8; 9 * 1024 * 1024];
+        writer
+            .add_all(
+                vec![
+                    Item::new(EntryMeta::file("small.txt", 1), b"x".to_vec()),
+                    Item::new(EntryMeta::file("big.bin", big.len() as u64), big),
+                ],
+                &ctx,
+            )
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut reader = SevenZReader::new(
+            Source::memory("wave.7z", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_full_wave_is_flushed_before_the_next_block() {
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            solid: false,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut ctx = OpContext::silent();
+        ctx.budget.threads = 4;
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        let items = (0..=WAVE_BLOCKS)
+            .map(|index| {
+                Item::new(
+                    EntryMeta::file(format!("f{index:04}.txt"), 1),
+                    b"x".to_vec(),
+                )
+            })
+            .collect();
+        writer.add_all(items, &ctx).unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut reader = SevenZReader::new(
+            Source::memory("wave.7z", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        assert_eq!(reader.entries(&ctx).unwrap().len(), WAVE_BLOCKS + 1);
+    }
+
+    #[test]
+    fn a_damaged_block_is_told_apart_from_a_sink_that_stops() {
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Lzma2),
+            solid: true,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let ctx = OpContext::silent();
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 5), &mut &b"hello"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("b.txt", 5), &mut &b"world"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut bytes = packed.into_inner();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0x5a;
+        let mut reader = SevenZReader::new(
+            Source::memory("hurt.7z", bytes.clone()),
+            OpenOptions::default(),
+        );
+        let _ = reader.extract(&Selection::All, &Drain, &ctx);
+        let mut reader =
+            SevenZReader::new(Source::memory("hurt.7z", bytes), OpenOptions::default());
+        let _ = reader.extract(&Selection::paths(["b.txt"]), &Drain, &ctx);
+        let mut packed = Cursor::new(Vec::new());
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 5), &mut &b"hello"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut reader = SevenZReader::new(
+            Source::memory("stop.7z", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        assert!(reader.extract(&Selection::All, &Stop, &ctx).is_err());
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Lzma2),
+            solid: true,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 5), &mut &b"hello"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("b.txt", 5), &mut &b"world"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut bytes = packed.into_inner();
+        let at = bytes.len() / 2;
+        bytes[at] ^= 0x5a;
+        let mut reader =
+            SevenZReader::new(Source::memory("hurt.7z", bytes), OpenOptions::default());
+        let _ = reader.entries(&ctx);
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(0);
+        let mut output = Cursor::new(Vec::new());
+        let _ = reader.rewrite(changes, &mut output, &ctx);
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Lzma2),
+            solid: true,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::directory("docs"), &mut io::empty(), &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("docs/a.txt", 5), &mut &b"hello"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("docs/b.txt", 5), &mut &b"world"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let bytes = packed.into_inner();
+        let mut reader = SevenZReader::new(
+            Source::memory("solid.7z", bytes.clone()),
+            OpenOptions::default(),
+        );
+        reader.entries(&ctx).unwrap();
+        reader
+            .extract(&Selection::paths(["docs"]), &Drain, &ctx)
+            .unwrap();
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(1);
+        let mut output = Cursor::new(Vec::new());
+        reader.rewrite(changes, &mut output, &ctx).unwrap();
+
+        for at in 32..bytes.len().saturating_sub(32) {
+            let mut hurt = bytes.clone();
+            hurt[at] ^= 0x5a;
+            let mut reader =
+                SevenZReader::new(Source::memory("hurt.7z", hurt), OpenOptions::default());
+            if reader.entries(&ctx).is_ok() {
+                let mut changes = Changes::none(ArchiveFormat::SevenZ);
+                changes.removed.insert(1);
+                let mut output = Cursor::new(Vec::new());
+                let _ = reader.rewrite(changes, &mut output, &ctx);
+                let mut reader = SevenZReader::new(
+                    Source::memory("hurt.7z", output.into_inner()),
+                    OpenOptions::default(),
+                );
+                let _ = reader.extract(&Selection::All, &Drain, &ctx);
+                break;
+            }
+        }
+        let stopped = OpContext::silent();
+        stopped.control.cancel();
+        let mut packed = Cursor::new(Vec::new());
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 5), &mut &b"hello"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("b.txt", 5), &mut &b"world"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut reader = SevenZReader::new(
+            Source::memory("solid.7z", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        reader.entries(&ctx).unwrap();
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(0);
+        let mut output = Cursor::new(Vec::new());
+        let _ = reader.rewrite(changes, &mut output, &stopped);
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Lzma2),
+            solid: true,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add_all(
+                vec![
+                    Item::new(EntryMeta::file("a.txt", 5), b"hello".to_vec()),
+                    Item::bare(EntryMeta::directory("mid")),
+                    Item::new(EntryMeta::file("b.txt", 5), b"world".to_vec()),
+                ],
+                &ctx,
+            )
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let bytes = packed.into_inner();
+        let mut reader = SevenZReader::new(
+            Source::memory("solid.7z", bytes.clone()),
+            OpenOptions::default(),
+        );
+        let listed = reader.entries(&ctx).unwrap();
+        let gone = listed
+            .iter()
+            .find(|entry| entry.meta.path == "a.txt")
+            .unwrap()
+            .index;
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(gone);
+        let mut output = Cursor::new(Vec::new());
+        reader.rewrite(changes, &mut output, &ctx).unwrap();
+
+        for at in 0..32.min(bytes.len()) {
+            let mut hurt = bytes.clone();
+            hurt[at] ^= 0x5a;
+            let mut reader = SevenZReader::new(
+                Source::memory("hurt.7z", hurt.clone()),
+                OpenOptions::default(),
+            );
+            let Ok(listed) = reader.entries(&ctx) else {
+                continue;
+            };
+            let _ = listed.iter().any(|entry| entry.meta.path == "a.txt");
+        }
+        let stop = 32.min(bytes.len().saturating_sub(32));
+        for at in stop..bytes.len().saturating_sub(32) {
+            let mut hurt = bytes.clone();
+            hurt[at] ^= 0x5a;
+            let mut reader = SevenZReader::new(
+                Source::memory("hurt.7z", hurt.clone()),
+                OpenOptions::default(),
+            );
+            let Ok(listed) = reader.entries(&ctx) else {
+                continue;
+            };
+            let Some(gone) = listed
+                .iter()
+                .find(|entry| entry.meta.path == "a.txt")
+                .map(|entry| entry.index)
+            else {
+                continue;
+            };
+            if let Some(loaded) = reader.loaded.as_ref() {
+                let archive = loaded.archive.clone();
+                let staying: Vec<usize> = archive
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| file.has_stream)
+                    .map(|(index, _)| index)
+                    .collect();
+                let (tx, _rx) = mpsc::sync_channel(4);
+                let _ = reader.feed(&archive, 0, &staying, &SzPassword::empty(), &tx, &ctx);
+            }
+            let mut changes = Changes::none(ArchiveFormat::SevenZ);
+            changes.removed.insert(gone);
+            let mut output = Cursor::new(Vec::new());
+            let rewritten = reader.rewrite(changes, &mut output, &ctx);
+            let mut reader = SevenZReader::new(
+                Source::memory("hurt.7z", hurt.clone()),
+                OpenOptions::default(),
+            );
+            let extracted = reader.extract(&Selection::All, &Drain, &ctx);
+            let _ = (rewritten, extracted);
+        }
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Lzma2),
+            solid: true,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 5), &mut &b"hello"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("b.txt", 5), &mut &b"world"[..], &ctx)
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let mut reader = SevenZReader::new(
+            Source::memory("solid.7z", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        reader.entries(&ctx).unwrap();
+        let stopped = OpContext::silent();
+        let cancel = OpContext {
+            progress: Arc::new(CancelOnEntry(stopped.control.clone())),
+            control: stopped.control.clone(),
+            ..OpContext::silent()
+        };
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(0);
+        let mut output = Cursor::new(Vec::new());
+        assert!(reader.rewrite(changes, &mut output, &cancel).is_err());
+
+        let archive = reader.loaded.as_ref().unwrap().archive.clone();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        reader
+            .feed(&archive, 0, &[], &SzPassword::empty(), &tx, &ctx)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_listed_block_that_no_longer_matches_its_files_is_refused() {
+        let ctx = OpContext::silent();
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Lzma2),
+            solid: true,
+            ..CreateOptions::new(ArchiveFormat::SevenZ)
+        };
+        let mut writer = SevenZCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add_all(
+                vec![
+                    Item::new(EntryMeta::file("a.txt", 5), b"hello".to_vec()),
+                    Item::new(EntryMeta::file("b.txt", 5), b"world".to_vec()),
+                ],
+                &ctx,
+            )
+            .unwrap();
+        ArchiveWriter::finish(Box::new(writer)).unwrap();
+        let bytes = packed.into_inner();
+
+        let mut reader = SevenZReader::new(
+            Source::memory("solid.7z", bytes.clone()),
+            OpenOptions::default(),
+        );
+        reader.entries(&ctx).unwrap();
+        let index = reader
+            .loaded
+            .as_ref()
+            .unwrap()
+            .archive
+            .files
+            .iter()
+            .position(|file| file.has_stream)
+            .unwrap();
+        reader
+            .loaded
+            .as_mut()
+            .unwrap()
+            .archive
+            .stream_map
+            .file_block_index[index] = Some(99);
+        assert!(reader.extract(&Selection::All, &Drain, &ctx).is_err());
+        let mut changes = Changes::none(ArchiveFormat::SevenZ);
+        changes.removed.insert(0);
+        let mut output = Cursor::new(Vec::new());
+        assert!(reader.rewrite(changes, &mut output, &ctx).is_err());
+
+        let mut reader =
+            SevenZReader::new(Source::memory("solid.7z", bytes), OpenOptions::default());
+        reader.entries(&ctx).unwrap();
+        reader
+            .loaded
+            .as_mut()
+            .unwrap()
+            .archive
+            .stream_map
+            .block_first_file_index
+            .clear();
+        let archive = reader.loaded.as_ref().unwrap().archive.clone();
+        let staying: Vec<usize> = archive
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.has_stream)
+            .map(|(index, _)| index)
+            .collect();
+        let (tx, _rx) = mpsc::sync_channel(4);
+        assert!(reader
+            .feed(&archive, 0, &staying, &SzPassword::empty(), &tx, &ctx)
+            .is_err());
+        assert!(reader.extract(&Selection::All, &Drain, &ctx).is_err());
     }
 }

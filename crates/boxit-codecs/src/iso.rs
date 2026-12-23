@@ -1281,6 +1281,13 @@ pub(crate) mod tests {
         assert!(ridge.target.as_ref().is_some_and(|t| t.starts_with(b"/")));
         // Truncated SL length stops the walk.
         ridge.link(&[0, 0, 9, b'x']);
+        let mut long = Ridge::default();
+        let chunk = vec![b'a'; 200];
+        for _ in 0..400 {
+            let mut part = vec![0, 0, 200];
+            part.extend_from_slice(&chunk);
+            long.link(&part);
+        }
         // Times: short stamps and a truncated table.
         ridge.times(&[0b0000_0111, 123, 1, 2, 3, 4, 5, 0]);
         assert!(ridge.created.is_some());
@@ -1302,5 +1309,47 @@ pub(crate) mod tests {
         let volume = Volume::parse(&sector, true).unwrap();
         assert_eq!((volume.block, volume.joliet), (512, true));
         assert!(Volume::parse(&[0; 8], false).is_none());
+    }
+
+    #[test]
+    fn rock_ridge_fields_that_stop_or_continue_are_read() {
+        let mut marks = ridge_marks();
+        marks.extend([b'N', b'M', 3, 1]);
+        marks.extend([b'S', b'T', 4, 1]);
+        let mut stop = named(b"end");
+        stop.extend([b'S', b'T', 4, 1]);
+        stop.extend(named(b"ignored"));
+        let bytes = image(&[
+            (16, descriptor(PRIMARY, 18, false)),
+            (
+                18,
+                folder(18, &marks, &[record(b"END.TXT;1", 20, 4, 0, &stop)]),
+            ),
+            (20, b"data".to_vec()),
+        ]);
+        let got = read(bytes).unwrap();
+        assert!(got.iter().any(|(entry, _)| entry.meta.path == "end"));
+
+        let far = field(b"CE", &[both(25), both(8), both(70_000)].concat());
+        let endless = image(&[
+            (16, descriptor(PRIMARY, 18, false)),
+            (
+                18,
+                folder(
+                    18,
+                    &ridge_marks(),
+                    &[record(b"SHORT.TXT;1", 20, 4, 0, &far)],
+                ),
+            ),
+            (20, b"data".to_vec()),
+            (25, vec![0u8; SECTOR as usize]),
+        ]);
+        assert_eq!(read(endless).unwrap_err().code, "damaged");
+
+        let empty = image(&[
+            (16, descriptor(PRIMARY, 18, false)),
+            (18, vec![0u8; SECTOR as usize]),
+        ]);
+        let _ = read(empty);
     }
 }

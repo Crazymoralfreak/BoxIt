@@ -376,5 +376,15 @@ pub(crate) mod tests {
         bytes.extend(header("#1/20", 4).into_bytes());
         bytes.extend(b"abcd");
         assert_eq!(read(bytes).unwrap_err().code, "damaged");
+        // A newline that pads the last member may follow it.
+        let mut padded = gnu(&FILES);
+        padded.push(b'\n');
+        assert_eq!(read(padded).unwrap(), wanted());
+        // A table of long names larger than any archive keeps.
+        let table = NAME_TABLE_LIMIT as usize + 1;
+        let mut huge = MAGIC.to_vec();
+        huge.extend(header("//", table).into_bytes());
+        huge.resize(huge.len() + table, 0);
+        assert_eq!(read(huge).unwrap_err().code, "damaged");
     }
 }

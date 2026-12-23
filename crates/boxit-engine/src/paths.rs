@@ -178,4 +178,25 @@ mod tests {
         let paths = Paths::locate(None, |_| Some(OsString::new()));
         assert!(paths.root.starts_with(env::temp_dir()));
     }
+
+    #[test]
+    fn home_is_used_when_the_data_variable_is_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let variable = |name: &str| match name {
+            "HOME" => Some(home.path().as_os_str().to_owned()),
+            _ => None,
+        };
+        let paths = Paths::locate(None, variable);
+        if cfg!(windows) {
+            assert!(paths.root.starts_with(env::temp_dir()));
+        } else {
+            assert!(paths.root.starts_with(home.path()), "{:?}", paths.root);
+        }
+    }
+
+    #[test]
+    fn detect_finds_a_folder_for_this_copy() {
+        let paths = Paths::detect();
+        assert!(!paths.root.as_os_str().is_empty());
+    }
 }

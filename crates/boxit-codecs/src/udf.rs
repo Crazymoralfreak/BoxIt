@@ -821,7 +821,7 @@ mod tests {
 
     fn clock() -> [u8; 12] {
         let mut stamp = [0u8; 12];
-        stamp[0..2].copy_from_slice(&((1u16 << 12) | 60).to_le_bytes());
+        stamp[0..2].copy_from_slice(&((1u16 << 12) | 0x3c).to_le_bytes());
         stamp[2..4].copy_from_slice(&2020u16.to_le_bytes());
         stamp[4] = 1;
         stamp[5] = 2;
@@ -976,10 +976,7 @@ mod tests {
 
     impl<T> Expected<T> for Result<T> {
         fn fail(self) -> boxit_core::Error {
-            match self {
-                Err(error) => error,
-                Ok(_) => panic!("an error was expected"),
-            }
+            self.err().unwrap()
         }
     }
 
@@ -1159,43 +1156,49 @@ mod tests {
 
         let mut undescribed = volume(&type1(0), 1, 0);
         undescribed[258 * BLOCK..259 * BLOCK].fill(0);
-        let error = with_disc(undescribed, |disc| list(disc)).fail();
+        let error = with_disc(undescribed, list).fail();
         assert!(detail(error).contains("not described"));
 
         let mut sizes = volume(&type1(0), 1, 0);
         put(&mut sizes, 258 * BLOCK + 212, 1024u32.to_le_bytes());
-        let error = with_disc(sizes, |disc| list(disc)).fail();
+        let error = with_disc(sizes, list).fail();
         assert!(detail(error).contains("blocks of two sizes"));
 
         let virtual_map = type2("*UDF Virtual Partition", 0, None);
-        let error = with_disc(volume(&virtual_map, 1, 0), |disc| list(disc)).fail();
+        let error = with_disc(volume(&virtual_map, 1, 0), list).fail();
         assert!(detail(error).contains("piece by piece"));
 
         let unknown = type2("*UDF Unknown Partition", 0, None);
-        let error = with_disc(volume(&unknown, 1, 0), |disc| list(disc)).fail();
+        let error = with_disc(volume(&unknown, 1, 0), list).fail();
         assert!(detail(error).contains("unknown kind"));
 
-        let error = with_disc(volume(&[4, 6, 0, 0, 0, 0], 1, 0), |disc| list(disc)).fail();
+        let error = with_disc(volume(&[4, 6, 0, 0, 0, 0], 1, 0), list).fail();
         assert!(detail(error).contains("unknown kind"));
 
-        let error = with_disc(volume(&type1(7), 1, 0), |disc| list(disc)).fail();
+        let error = with_disc(volume(&type1(7), 1, 0), list).fail();
         assert!(detail(error).contains("not described"));
 
         // The anchor names a sequence that ends before it starts.
         let mut image = volume(&type1(0), 1, 0);
         place(&mut image, 256, &descriptor(TAG_ANCHOR, |_| {}));
-        let error = with_disc(image, |disc| list(disc)).fail();
+        let error = with_disc(image, list).fail();
         assert!(detail(error).contains("not described"));
 
         let mut image = volume(&type1(0), 1, 0);
         place(&mut image, 280, &descriptor(TAG_ANCHOR, |_| {}));
-        let error = with_disc(image, |disc| list(disc)).fail();
+        let error = with_disc(image, list).fail();
         assert!(detail(error).contains("set of files is not where"));
 
         let mut image = volume(&type1(0), 1, 0);
         place(&mut image, 281, &entry(TAG_FILE, KIND_FILE, 0, 0, &[]));
-        let error = with_disc(image, |disc| list(disc)).fail();
+        let error = with_disc(image, list).fail();
         assert!(detail(error).contains("root is not a folder"));
+
+        // The table of partitions ends before the count of its items.
+        let _ = with_disc(volume(&type1(0), 2, 0), list);
+        let mut short = type1(0);
+        short[1] = 20;
+        let _ = with_disc(volume(&short, 1, 0), list);
     }
 
     #[test]
@@ -1213,7 +1216,7 @@ mod tests {
     fn volume_descriptors_redirect_replace_and_stop() {
         let empty = with_disc(vec![0; 512], |disc| describe(disc, 512, &[0; 8]).unwrap());
         assert!(empty.logical.is_none());
-        assert!(empty.partitions.is_empty());
+        assert_eq!(empty.partitions.len(), 0);
 
         let mut image = vec![0u8; 8 * BLOCK];
         place(
@@ -1318,7 +1321,7 @@ mod tests {
         let file = with_volume(extended, 512, plain(512), |volume| {
             volume.file(0, 0).unwrap()
         });
-        assert!(file.extents.is_empty());
+        assert_eq!(file.extents.len(), 0);
         assert!(file.created.is_some());
 
         let error = with_volume(

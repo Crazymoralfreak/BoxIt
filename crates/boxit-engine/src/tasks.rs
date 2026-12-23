@@ -461,12 +461,12 @@ mod tests {
     use std::time::Duration;
 
     use boxit_codecs::names::NameEncoding;
-    use boxit_core::{ArchiveFormat, ConflictPolicy, Level};
+    use boxit_core::{ArchiveFormat, ConflictPolicy, ExtractOptions, Level};
     use tempfile::TempDir;
 
     use super::*;
     use crate::browse::{Sort, ROOT};
-    use crate::jobs::{JobState, Question, Reply};
+    use crate::jobs::{ConflictChoice, JobState, Question, Reply};
     use crate::sessions::Sessions;
     use crate::testing::{plant, tree};
 
@@ -777,6 +777,10 @@ mod tests {
             work.join("data.zip.zip")
         );
         assert_eq!(archive_for(&[], ArchiveFormat::Zip), None);
+        assert_eq!(
+            archive_for(&[PathBuf::from(".")], ArchiveFormat::Zip).as_deref(),
+            Some(Path::new("archive.zip"))
+        );
     }
 
     #[test]
@@ -827,6 +831,35 @@ mod tests {
         fs::remove_file(&archive).unwrap();
         let error = drag(&session).unwrap_err();
         assert_eq!(error.code, "notFound");
+    }
+
+    #[test]
+    fn a_drag_whose_folder_is_gone_cannot_be_finished() {
+        let root = TempDir::new().unwrap();
+        plant(&root.path().join("photos"), &[("c.txt", "gamma")]);
+        let jobs = Jobs::new();
+        let archive = root.path().join("photos.zip");
+        let request = CreateRequest {
+            sources: vec![root.path().join("photos")],
+            destination: archive.clone(),
+            options: options(ArchiveFormat::Zip),
+            overwrite: false,
+            layout: Layout::Whole,
+        };
+        assert_eq!(
+            jobs.wait(create(&jobs, request)).unwrap().state,
+            JobState::Done
+        );
+        let sessions = Sessions::new();
+        let session = sessions
+            .open(&archive, None, NameEncoding::Auto, &OpContext::silent())
+            .unwrap();
+        let photos = session.index.order(ROOT, Sort::default())[0];
+        let temp = root.path().join("temp");
+        let started = drag_start(&jobs, session, photos, Vec::new(), &temp);
+        assert_eq!(jobs.wait(started.job).unwrap().state, JobState::Done);
+        fs::remove_dir_all(&started.folder).unwrap();
+        assert!(drag_finish(&jobs, &started).is_err());
     }
 
     #[test]
@@ -936,5 +969,123 @@ mod tests {
             folder: PathBuf::from("nowhere"),
         };
         assert_eq!(drag_finish(&jobs, &drag).unwrap_err().code, "cancelled");
+    }
+
+    #[test]
+    fn an_extraction_that_asks_about_conflicts_and_links_uses_the_answers() {
+        let root = TempDir::new().unwrap();
+        plant(&root.path().join("docs"), &[("a.txt", "alpha")]);
+        let archive = root.path().join("docs.zip");
+        let jobs = Jobs::new();
+        assert_eq!(
+            jobs.wait(create(
+                &jobs,
+                CreateRequest {
+                    sources: vec![root.path().join("docs")],
+                    destination: archive.clone(),
+                    options: options(ArchiveFormat::Zip),
+                    overwrite: false,
+                    layout: Layout::Whole,
+                }
+            ))
+            .unwrap()
+            .state,
+            JobState::Done
+        );
+        let sessions = Sessions::new();
+        let session = sessions
+            .open(&archive, None, NameEncoding::Auto, &OpContext::silent())
+            .unwrap();
+        let destination = root.path().join("out");
+        fs::create_dir(&destination).unwrap();
+        fs::create_dir(destination.join("docs")).unwrap();
+        fs::write(destination.join("docs").join("a.txt"), "old").unwrap();
+        let job = extract(
+            &jobs,
+            ExtractTask {
+                session,
+                base: ROOT,
+                rows: Vec::new(),
+                destination: destination.clone(),
+                threads: 0,
+                options: ExtractOptions {
+                    conflicts: ConflictPolicy::Ask,
+                    ..ExtractOptions::default()
+                },
+            },
+        );
+        let Question::Conflict { id, .. } = question(&jobs, job) else {
+            panic!("another question");
+        };
+        assert!(jobs.answer(
+            job,
+            id,
+            Reply::Conflict {
+                choice: ConflictChoice::Overwrite,
+                all: false,
+            }
+        ));
+        assert_eq!(jobs.wait(job).unwrap().state, JobState::Done);
+        assert_eq!(
+            fs::read_to_string(destination.join("docs").join("a.txt")).unwrap(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn an_extraction_that_asks_about_a_link_uses_the_answer() {
+        let root = TempDir::new().unwrap();
+        let archive = root.path().join("links.tar");
+        let mut packed = std::io::Cursor::new(Vec::new());
+        let options = CreateOptions::new(ArchiveFormat::Tar);
+        let mut writer =
+            boxit_codecs::create(&mut packed, &options, boxit_core::Budget::default()).unwrap();
+        writer
+            .add(
+                &EntryMeta::file("a.txt", 5),
+                &mut &b"hello"[..],
+                &OpContext::silent(),
+            )
+            .unwrap();
+        writer
+            .add(
+                &EntryMeta::symlink("link.txt", "a.txt"),
+                &mut std::io::empty(),
+                &OpContext::silent(),
+            )
+            .unwrap();
+        boxit_core::ArchiveWriter::finish(writer).unwrap();
+        fs::write(&archive, packed.into_inner()).unwrap();
+
+        let jobs = Jobs::new();
+        let sessions = Sessions::new();
+        let session = sessions
+            .open(&archive, None, NameEncoding::Auto, &OpContext::silent())
+            .unwrap();
+        let destination = root.path().join("out");
+        let job = extract(
+            &jobs,
+            ExtractTask {
+                session,
+                base: ROOT,
+                rows: Vec::new(),
+                destination: destination.clone(),
+                threads: 0,
+                options: ExtractOptions {
+                    conflicts: ConflictPolicy::Overwrite,
+                    symlinks: boxit_core::SymlinkPolicy::Ask,
+                    ..ExtractOptions::default()
+                },
+            },
+        );
+        let asked = loop {
+            match question(&jobs, job) {
+                Question::Symlink { id, .. } => break id,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        assert!(jobs.answer(job, asked, Reply::Symlink { create: false }));
+        assert_eq!(jobs.wait(job).unwrap().state, JobState::Done);
+        assert!(!destination.join("link.txt").exists());
     }
 }

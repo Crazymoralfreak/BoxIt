@@ -477,6 +477,81 @@ mod tests {
     }
 
     #[test]
+    fn a_date_that_does_not_exist_is_not_a_time() {
+        assert!(from_local(Civil {
+            year: 2023,
+            month: 13,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        })
+        .is_none());
+        assert!(from_local(Civil {
+            year: 2023,
+            month: 1,
+            day: 1,
+            hour: 24,
+            minute: 0,
+            second: 0,
+        })
+        .is_none());
+        let _ = from_local(Civil {
+            year: 2024,
+            month: 3,
+            day: 10,
+            hour: 2,
+            minute: 30,
+            second: 0,
+        });
+        let _ = from_local(Civil {
+            year: 2023,
+            month: 3,
+            day: 26,
+            hour: 2,
+            minute: 30,
+            second: 0,
+        });
+        assert!(to_local(Timestamp {
+            seconds: i64::MAX,
+            nanos: 0,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn copy_retries_an_interrupted_read_and_reports_the_rest() {
+        struct Once {
+            interrupted: bool,
+            data: &'static [u8],
+        }
+        impl Read for Once {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = self.data.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&self.data[..count]);
+                self.data = &self.data[count..];
+                Ok(count)
+            }
+        }
+        let mut output = Vec::new();
+        copy(
+            &mut Once {
+                interrupted: false,
+                data: b"abc",
+            },
+            &mut output,
+            &OpContext::silent(),
+        )
+        .unwrap();
+        assert_eq!(output, b"abc");
+        assert!(copy(&mut Breaks(0), &mut Vec::new(), &OpContext::silent()).is_err());
+    }
+
+    #[test]
     fn local_time_round_trips() {
         let time = Timestamp::from_seconds(1_700_000_000);
         let civil = to_local(time).unwrap();
@@ -569,5 +644,19 @@ mod tests {
         assert_eq!(read_link_target(&mut &b"../x"[..]).unwrap(), "../x");
         let long = vec![b'a'; MAX_LINK_TARGET as usize + 1];
         assert!(read_link_target(&mut long.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_system_error_keeps_its_code() {
+        struct Coded;
+        impl Read for Coded {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(5))
+            }
+        }
+        let mut watched = Watched::new(Coded);
+        let mut buf = [0u8; 1];
+        assert!(watched.read(&mut buf).is_err());
+        assert!(watched.failure().is_some());
     }
 }

@@ -401,4 +401,27 @@ mod tests {
         };
         assert_eq!(screen.password(&request), None);
     }
+
+    #[test]
+    fn a_live_screen_keeps_the_entry_name() {
+        let host = Host {
+            language: String::from("en"),
+            prompts: false,
+        };
+        let screen = Screen::new(&host, true);
+        screen.entry("docs/readme.txt");
+        assert_eq!(&*lock(&screen.entry), "docs/readme.txt");
+    }
+
+    #[test]
+    fn a_busy_entry_name_is_left_as_it_is() {
+        let host = Host {
+            language: String::from("en"),
+            prompts: false,
+        };
+        let screen = Screen::new(&host, true);
+        let held = lock(&screen.entry);
+        screen.entry("docs/readme.txt");
+        assert!(held.is_empty());
+    }
 }

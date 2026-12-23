@@ -588,4 +588,23 @@ pub(crate) mod tests {
         }]);
         assert_eq!(read(link).unwrap_err().code, "damaged");
     }
+
+    #[test]
+    fn empty_numbers_and_shared_names_without_content_are_read() {
+        let mut blank = newc(&[file("a.txt", b"x")]);
+        blank[6..14].fill(b' ');
+        let got = read(blank).unwrap();
+        assert_eq!(got[0].0.meta.path, "a.txt");
+
+        let empty = |name| Spec {
+            inode: 9,
+            links: 2,
+            ..file(name, b"")
+        };
+        let got = read(newc(&[empty("one"), empty("two")])).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!(got
+            .iter()
+            .all(|(entry, _)| entry.meta.kind == EntryKind::File));
+    }
 }

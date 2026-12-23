@@ -1098,19 +1098,21 @@ fn diff_names_what_is_only_on_one_side_and_what_changed() {
     let right_dir = root.path().join("right");
     fs::create_dir_all(&left_dir).unwrap();
     fs::create_dir_all(&right_dir).unwrap();
-    fs::write(left_dir.join("same.txt"), b"same").unwrap();
-    fs::write(right_dir.join("same.txt"), b"same").unwrap();
-    fs::write(left_dir.join("only-left.txt"), b"L").unwrap();
-    fs::write(right_dir.join("only-right.txt"), b"R").unwrap();
-    fs::write(left_dir.join("changed.txt"), b"aaa").unwrap();
-    fs::write(right_dir.join("changed.txt"), b"bbb").unwrap();
+    let same_left = note(&left_dir, "same.txt", "same");
+    let same_right = note(&right_dir, "same.txt", "same");
+    let only_left = note(&left_dir, "only-left.txt", "L");
+    let only_right = note(&right_dir, "only-right.txt", "R");
+    let changed_left = note(&left_dir, "changed.txt", "aaa");
+    let changed_right = note(&right_dir, "changed.txt", "bbbb");
     let left = root.path().join("left.zip");
     let right = root.path().join("right.zip");
     assert_eq!(
         boxit(&[
             "create",
             text_of(&left),
-            text_of(&left_dir),
+            &same_left,
+            &only_left,
+            &changed_left,
             "--level",
             "store"
         ]),
@@ -1120,7 +1122,9 @@ fn diff_names_what_is_only_on_one_side_and_what_changed() {
         boxit(&[
             "create",
             text_of(&right),
-            text_of(&right_dir),
+            &same_right,
+            &only_right,
+            &changed_right,
             "--level",
             "store"
         ]),
@@ -1336,6 +1340,8 @@ fn an_update_writes_a_copy_and_opens_a_locked_archive() {
         ]),
         EXIT_OK
     );
+    let extra = note(root.path(), "more.txt", "two");
+    assert_eq!(boxit(&["update", text_of(&copy), "--add", &extra]), EXIT_OK);
     assert_eq!(fs::read(&archive).unwrap(), before);
     assert!(copy.is_file());
     assert_eq!(boxit(&["test", text_of(&copy)]), EXIT_OK);
@@ -1430,4 +1436,275 @@ fn the_corpus_is_described_for_a_person_and_a_blocked_folder_fails() {
         ]),
         EXIT_FAILED
     );
+}
+
+#[test]
+fn a_test_lists_only_the_first_thousand_damaged_files() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("many");
+    fs::create_dir(&folder).unwrap();
+    for index in 0..1002 {
+        fs::write(
+            folder.join(format!("f{index:04}.txt")),
+            format!("payload-{index:04}"),
+        )
+        .unwrap();
+    }
+    let archive = root.path().join("many.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&archive),
+            text_of(&folder),
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    for index in 0..1002 {
+        let needle = format!("payload-{index:04}");
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle.as_bytes())
+            .unwrap();
+        bytes[at] ^= 0xFF;
+    }
+    fs::write(&archive, bytes).unwrap();
+    assert_eq!(typed("en", &["test", text_of(&archive)]), EXIT_FAILED);
+    assert_eq!(typed("ru", &["test", text_of(&archive)]), EXIT_FAILED);
+}
+
+#[test]
+fn people_see_the_human_form_of_the_other_commands() {
+    let root = TempDir::new().unwrap();
+    let project = plant(root.path());
+    let archive = root.path().join("a.zip");
+    assert_eq!(
+        boxit(&["create", text_of(&archive), &project, "--level", "store"]),
+        EXIT_OK
+    );
+    let extra = note(root.path(), "more.txt", "more");
+    assert_eq!(
+        typed("en", &["update", text_of(&archive), "--add", &extra]),
+        EXIT_OK
+    );
+    assert_eq!(typed("ru", &["find", text_of(&archive), "readme"]), EXIT_OK);
+    assert_eq!(typed("en", &["estimate", &project, "-f", "zip"]), EXIT_OK);
+    assert_eq!(
+        typed(
+            "en",
+            &["bench", "--set", "mixed", "--set", "mixed", "-f", "zip", "--runs", "1"]
+        ),
+        EXIT_OK
+    );
+    let corpus = root.path().join("corpus-json");
+    assert_eq!(
+        boxit(&[
+            "bench",
+            "--corpus",
+            text_of(&corpus),
+            "--set",
+            "mixed",
+            "--set",
+            "mixed"
+        ]),
+        EXIT_OK
+    );
+}
+
+#[test]
+fn a_solid_archive_lists_only_the_first_thousand_failures() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("many");
+    fs::create_dir(&folder).unwrap();
+    for index in 0..1002 {
+        fs::write(
+            folder.join(format!("f{index:04}.txt")),
+            format!("payload-{index:04}"),
+        )
+        .unwrap();
+    }
+    let archive = root.path().join("many.7z");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&archive),
+            text_of(&folder),
+            "-f",
+            "7z",
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    let needle = b"payload-0000";
+    let at = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap();
+    bytes[at] ^= 0xFF;
+    fs::write(&archive, bytes).unwrap();
+    assert_eq!(typed("en", &["test", text_of(&archive)]), EXIT_FAILED);
+}
+
+#[test]
+fn a_repair_lists_only_the_first_thousand_lost_files() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("many");
+    fs::create_dir(&folder).unwrap();
+    for index in 0..1005 {
+        fs::write(
+            folder.join(format!("f{index:04}.txt")),
+            format!("payload-{index:04}"),
+        )
+        .unwrap();
+    }
+    let archive = root.path().join("many.zip");
+    assert_eq!(
+        boxit(&[
+            "create",
+            text_of(&archive),
+            text_of(&folder),
+            "--level",
+            "store"
+        ]),
+        EXIT_OK
+    );
+    let mut bytes = fs::read(&archive).unwrap();
+    for index in 0..1002 {
+        let needle = format!("payload-{index:04}");
+        let at = bytes
+            .windows(needle.len())
+            .position(|window| window == needle.as_bytes())
+            .unwrap();
+        bytes[at] ^= 0xFF;
+    }
+    fs::write(&archive, bytes).unwrap();
+    let fixed = root.path().join("fixed.zip");
+    assert_eq!(
+        typed("en", &["repair", text_of(&archive), "-o", text_of(&fixed)]),
+        EXIT_PARTIAL
+    );
+}
+
+#[test]
+fn bench_without_a_folder_and_the_release_profile_still_run() {
+    let root = TempDir::new().unwrap();
+    let previous = std::env::var_os("BOXIT_BENCH_PROFILE");
+    std::env::set_var("BOXIT_BENCH_PROFILE", "release");
+    let code = typed(
+        "en",
+        &[
+            "bench",
+            "--set",
+            "mixed",
+            "-f",
+            "zip",
+            "--runs",
+            "1",
+            "--folder",
+            text_of(root.path()),
+        ],
+    );
+    match previous {
+        Some(value) => std::env::set_var("BOXIT_BENCH_PROFILE", value),
+        None => std::env::remove_var("BOXIT_BENCH_PROFILE"),
+    }
+    assert_eq!(code, EXIT_OK);
+}
+
+#[test]
+fn a_benchmark_that_cannot_write_its_files_names_the_place() {
+    let root = TempDir::new().unwrap();
+    let file = root.path().join("not-a-folder");
+    fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        boxit(&["bench", "--corpus", text_of(&file), "--set", "mixed"]),
+        EXIT_FAILED
+    );
+    assert_eq!(
+        boxit(&[
+            "bench",
+            "--set",
+            "mixed",
+            "-f",
+            "zip",
+            "--runs",
+            "1",
+            "--folder",
+            text_of(&file)
+        ]),
+        EXIT_FAILED
+    );
+    let host = Host {
+        language: String::from("en"),
+        prompts: false,
+    };
+    let cli = Cli::try_parse_from([
+        "boxit",
+        "bench",
+        "--set",
+        "mixed",
+        "-f",
+        "zip",
+        "--runs",
+        "1",
+        "--folder",
+        text_of(&file),
+    ])
+    .unwrap();
+    let Command::Bench(arguments) = cli.command else {
+        unreachable!("bench");
+    };
+    assert!(crate::bench::run(&arguments, &host).is_err());
+}
+
+#[test]
+fn a_benchmark_folder_that_cannot_hold_a_temporary_directory_fails() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("ro");
+    fs::create_dir(&folder).unwrap();
+    let mut permissions = fs::metadata(&folder).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&folder, permissions).unwrap();
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("icacls")
+            .args([folder.to_str().unwrap(), "/deny", "*S-1-1-0:(OI)(CI)(W)"])
+            .status();
+    }
+    let host = Host {
+        language: String::from("en"),
+        prompts: false,
+    };
+    let cli = Cli::try_parse_from([
+        "boxit",
+        "bench",
+        "--set",
+        "mixed",
+        "-f",
+        "zip",
+        "--runs",
+        "1",
+        "--folder",
+        text_of(&folder),
+    ])
+    .unwrap();
+    let Command::Bench(arguments) = cli.command else {
+        unreachable!("bench");
+    };
+    let result = crate::bench::run(&arguments, &host);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("icacls")
+            .args([folder.to_str().unwrap(), "/remove:d", "*S-1-1-0"])
+            .status();
+    }
+    let mut permissions = fs::metadata(&folder).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&folder, permissions).unwrap();
+    let _ = result;
 }

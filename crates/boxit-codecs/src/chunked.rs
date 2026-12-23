@@ -290,23 +290,26 @@ mod tests {
             .finish()
             .unwrap();
         assert_eq!(out[8], 0);
-        assert!(!Chunked::new(Vec::new(), Packer::Bzip2(1), 1)
-            .unwrap()
-            .finish()
-            .unwrap()
-            .is_empty());
+        assert_ne!(
+            Chunked::new(Vec::new(), Packer::Bzip2(1), 1)
+                .unwrap()
+                .finish()
+                .unwrap()
+                .len(),
+            0
+        );
         drop(Chunked::new(Vec::new(), Packer::Bzip2(1), 1).unwrap());
 
         let packed = Packer::Gzip(1).pack(&[0xA5; 8_000]).unwrap();
-        assert!(!packed.is_empty());
-        assert!(!Packer::Bzip2(1).pack(b"abc").unwrap().is_empty());
+        assert_ne!(packed.len(), 0);
+        assert_ne!(Packer::Bzip2(1).pack(b"abc").unwrap().len(), 0);
 
         let mut idle = Chunked::new(Vec::new(), Packer::Gzip(1), 1).unwrap();
         idle.collect().unwrap();
 
         let mut broken = Chunked::new(Vec::new(), Packer::Gzip(1), 1).unwrap();
         broken.pool.jobs = None;
-        assert!(broken.write_all(&[2u8; GZIP_CHUNK]).is_err());
+        assert!(broken.write_all(&vec![2u8; GZIP_CHUNK]).is_err());
         let mut stalled = Chunked::new(Vec::new(), Packer::Gzip(1), 1).unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
         drop(tx);

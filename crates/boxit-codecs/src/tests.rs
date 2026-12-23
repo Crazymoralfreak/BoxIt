@@ -1452,8 +1452,8 @@ fn an_archive_glued_to_a_program_reads_as_the_archive() {
     }
     let plain = folder.path().join("empty.exe");
     fs::write(&plain, program(640)).unwrap();
-    match open(&plain, OpenOptions::default()) {
-        Ok(_) => panic!("a program without an archive was opened"),
-        Err(error) => assert_eq!(error.code, "unknownFormat"),
-    }
+    assert_eq!(
+        open(&plain, OpenOptions::default()).err().unwrap().code,
+        "unknownFormat"
+    );
 }

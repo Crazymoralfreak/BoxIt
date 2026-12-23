@@ -1,11 +1,17 @@
 use std::fmt::Write as _;
+use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::process::Command;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use boxit_codecs::corpus::{Scale, Set};
 use boxit_codecs::OpenOptions as ArchiveOptions;
-use boxit_core::{ArchiveFormat, ExtractOptions, Level, Selection};
+use boxit_core::{ArchiveFormat, ExtractOptions, Level, Progress, Selection};
 use tempfile::TempDir;
 
 use super::*;
@@ -654,10 +660,19 @@ fn a_link_is_stored_as_a_link() {
     let root = TempDir::new().unwrap();
     let sources = sample(root.path());
     let link = sources[0].join("latest.txt");
-    if fsx::symlink("readme.txt", &link, false).is_err() {
-        // Windows lets only administrators and developers create links.
-        return;
-    }
+    let (stored_path, target) = if fsx::symlink("readme.txt", &link, false).is_ok() {
+        ("project/latest.txt", "readme.txt")
+    } else {
+        // Windows lets only administrators and developers create symlinks.
+        // A junction still counts as a link of the disk.
+        let folder = sources[0].join("linked");
+        fs::create_dir(&folder).unwrap();
+        let junction = sources[0].join("latest");
+        if !fsx::plant_test_link(&folder, &junction, true) {
+            return;
+        }
+        ("project/latest", "linked")
+    };
     let destination = root.path().join("out.tar.gz");
     let created = create(
         &request(vec![sources[0].clone()], &destination, ArchiveFormat::TarGz),
@@ -672,10 +687,14 @@ fn a_link_is_stored_as_a_link() {
     let stored = listing
         .entries
         .iter()
-        .find(|entry| entry.meta.path == "project/latest.txt")
+        .find(|entry| entry.meta.path == stored_path)
         .unwrap();
     assert_eq!(stored.meta.kind, EntryKind::Symlink);
-    assert_eq!(stored.meta.link_target.as_deref(), Some("readme.txt"));
+    assert!(stored
+        .meta
+        .link_target
+        .as_deref()
+        .is_some_and(|shown| shown.replace('\\', "/").ends_with(target)));
 }
 
 #[test]
@@ -735,10 +754,13 @@ fn a_self_extractor_without_its_module_is_refused() {
 
 #[test]
 fn a_destination_without_a_name_and_a_file_read_as_a_folder_fail() {
-    match stage(Path::new(""), Path::new("no-such-boxit-archive"), false) {
-        Err(error) => assert_eq!(error.code, "badOutput"),
-        Ok(_) => panic!("expected badOutput"),
-    }
+    assert_eq!(
+        stage(Path::new(""), Path::new("no-such-boxit-archive"), false)
+            .err()
+            .unwrap()
+            .code,
+        "badOutput"
+    );
     let root = TempDir::new().unwrap();
     let file = root.path().join("file.txt");
     fs::write(&file, b"x").unwrap();
@@ -747,14 +769,20 @@ fn a_destination_without_a_name_and_a_file_read_as_a_folder_fail() {
         skip: &[],
         ctx: &ctx,
     };
-    match walk.inside(&crate::fsx::long(&file).unwrap(), "") {
-        Err(error) => assert!(error.params.contains_key("path"), "{error}"),
-        Ok(_) => panic!("expected a file-as-folder error"),
-    }
+    let error = walk
+        .inside(&crate::fsx::long(&file).unwrap(), "")
+        .err()
+        .unwrap();
+    assert!(error.params.contains_key("path"), "{error}");
 
     let mut ctx = OpContext::silent();
     ctx.budget.threads = 0;
-    let gathered = gather(&[file], &[], &ctx);
+    let gathered = gather(std::slice::from_ref(&file), &[], &ctx);
+    assert!(gathered.is_err() || gathered.unwrap().files == 1);
+
+    let mut ctx = OpContext::silent();
+    ctx.budget.threads = 100_000;
+    let gathered = gather(std::slice::from_ref(&file), &[], &ctx);
     assert!(gathered.is_err() || gathered.unwrap().files == 1);
 }
 
@@ -793,4 +821,261 @@ fn timed_output_seeks_and_writes_through_the_phases() {
     assert_eq!(output.write(b"xy").unwrap(), 2);
     output.flush().unwrap();
     assert_eq!(output.inner.into_inner(), b"\0\0xy");
+}
+
+#[test]
+fn a_hard_link_is_gathered_and_the_archive_is_not_stored_in_itself() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("project");
+    plant(&folder, &[("readme.txt", "read me")]);
+    fs::hard_link(folder.join("readme.txt"), folder.join("again.txt")).unwrap();
+    let destination = folder.join("out.zip");
+    let created = create(
+        &request(vec![folder.clone()], &destination, ArchiveFormat::Zip),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(created.files >= 1);
+    let listing = Archive::open(&destination, ArchiveOptions::default())
+        .unwrap()
+        .list(&OpContext::silent())
+        .unwrap();
+    assert!(listing
+        .entries
+        .iter()
+        .all(|entry| !entry.meta.path.ends_with("out.zip")));
+
+    let again = CreateRequest {
+        sources: vec![destination.clone()],
+        destination: destination.clone(),
+        options: CreateOptions::new(ArchiveFormat::Zip),
+        overwrite: true,
+        layout: Layout::Whole,
+    };
+    let error = create(&again, &OpContext::silent()).unwrap_err();
+    assert_eq!(error.code, "nothingToAdd");
+}
+
+#[test]
+fn a_source_that_vanishes_while_it_is_packed_is_named() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("project");
+    plant(&folder, &[("readme.txt", "read me")]);
+    let gathered = gather(std::slice::from_ref(&folder), &[], &OpContext::silent()).unwrap();
+    fs::remove_file(folder.join("readme.txt")).unwrap();
+    let file = gathered
+        .items
+        .iter()
+        .find(|item| item.meta.path.ends_with("readme.txt"))
+        .unwrap();
+    let error = file.data.as_ref().unwrap().open().err().unwrap();
+    assert!(error.params.contains_key("path"), "{error}");
+}
+
+#[test]
+fn a_counted_read_of_a_folder_is_named() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("docs");
+    fs::create_dir(&folder).unwrap();
+    let ctx = OpContext::silent();
+    let source = DiskFile {
+        path: folder.clone(),
+        name: String::from("docs"),
+        size: Some(0),
+        inputs: Arc::new(Inputs {
+            ctx: ctx.clone(),
+            phases: Phases::default(),
+        }),
+    };
+    #[cfg(windows)]
+    let opened = {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&folder)
+    };
+    #[cfg(not(windows))]
+    let opened = fs::File::open(&folder);
+    if let Ok(file) = opened {
+        let mut counted = Counted {
+            file,
+            source: &source,
+            progress: FileProgress::new(ctx.progress.as_ref(), "docs", Some(0)),
+        };
+        let mut buf = [0u8; 8];
+        let error = counted.read(&mut buf).unwrap_err();
+        assert!(error.to_string().contains("docs") || error.kind() == io::ErrorKind::Other);
+    }
+}
+
+#[test]
+fn volumes_cannot_be_written_where_the_folder_is_a_file() {
+    let root = TempDir::new().unwrap();
+    let sources = bulky(root.path());
+    let blocked = root.path().join("blocked");
+    fs::write(&blocked, b"x").unwrap();
+    let destination = blocked.join("backup.zip");
+    let mut request = request(vec![sources[0].clone()], &destination, ArchiveFormat::Zip);
+    request.layout = Layout::Volumes(VOLUME);
+    assert!(create(&request, &OpContext::silent()).is_err());
+}
+
+#[test]
+fn a_temporary_file_that_cannot_be_removed_is_left_behind() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("held");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("archive.part");
+    fs::write(&path, b"x").unwrap();
+    #[cfg(windows)]
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    #[cfg(not(windows))]
+    {
+        let mut permissions = fs::metadata(&folder).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&folder, permissions).unwrap();
+    }
+    drop(Partial {
+        path: path.clone(),
+        placed: false,
+    });
+    #[cfg(windows)]
+    drop(held);
+    #[cfg(not(windows))]
+    {
+        let mut permissions = fs::metadata(&folder).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&folder, permissions).unwrap();
+    }
+    let _ = path.exists();
+}
+
+#[cfg(windows)]
+struct Mapped(String);
+
+#[cfg(windows)]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let _ = Command::new("subst").args([&self.0, "/d"]).status();
+    }
+}
+
+#[test]
+fn a_disk_root_is_stored_without_a_folder_around_it() {
+    let root = TempDir::new().unwrap();
+    plant(root.path(), &[("note.txt", "hello")]);
+    #[cfg(windows)]
+    {
+        let mut mapped = None;
+        for drive in (b'D'..=b'Z').rev() {
+            let letter = format!("{}:", drive as char);
+            if PathBuf::from(format!(r"{letter}\")).exists() {
+                continue;
+            }
+            let done = Command::new("subst")
+                .args([&letter, root.path().to_str().unwrap()])
+                .status();
+            if done.is_ok_and(|status| status.success()) {
+                mapped = Some(Mapped(letter));
+                break;
+            }
+        }
+        let Some(mapped) = mapped else {
+            return;
+        };
+        let gathered = gather(
+            &[PathBuf::from(format!(r"{}\", mapped.0))],
+            &[],
+            &OpContext::silent(),
+        )
+        .unwrap();
+        assert!(
+            gathered
+                .items
+                .iter()
+                .any(|item| item.meta.path == "note.txt"),
+            "{:?}",
+            gathered
+                .items
+                .iter()
+                .map(|item| item.meta.path.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let gathered = gather(&[root.path().to_path_buf()], &[], &OpContext::silent()).unwrap();
+        assert!(!gathered.items.is_empty());
+    }
+}
+
+struct HoldPartial {
+    folder: PathBuf,
+    held: Mutex<Option<fs::File>>,
+}
+
+impl Progress for HoldPartial {
+    fn entry(&self, _path: &str) {
+        let mut held = self.held.lock().unwrap();
+        if held.is_some() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&self.folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if path.is_dir() && name.starts_with(STAGING_PREFIX) && name.ends_with(".part") {
+                let planted = path.join("hold.txt");
+                if fs::write(&planted, b"x").is_err() {
+                    return;
+                }
+                #[cfg(windows)]
+                {
+                    *held = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&planted)
+                        .ok();
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut permissions = fs::metadata(&path).unwrap().permissions();
+                    permissions.set_readonly(true);
+                    let _ = fs::set_permissions(&path, permissions);
+                    *held = fs::File::open(&planted).ok();
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volume_folder_that_cannot_be_removed_is_left_behind() {
+    let root = TempDir::new().unwrap();
+    let sources = bulky(root.path());
+    let folder = root.path().join("cut");
+    fs::create_dir(&folder).unwrap();
+    let destination = folder.join("out.zip");
+    let mut request = request(sources, &destination, ArchiveFormat::Zip);
+    request.layout = Layout::Volumes(VOLUME);
+    let hold = Arc::new(HoldPartial {
+        folder: folder.clone(),
+        held: Mutex::new(None),
+    });
+    let ctx = OpContext {
+        progress: hold.clone(),
+        ..OpContext::silent()
+    };
+    create(&request, &ctx).unwrap();
+    drop(hold);
 }

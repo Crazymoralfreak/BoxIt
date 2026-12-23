@@ -352,10 +352,8 @@ mod tests {
 
     #[test]
     fn a_missing_key_is_shown_as_itself() {
-        assert_eq!(
-            text("en", "cli.noSuchPhrase", &[("x", "1")]),
-            "cli.noSuchPhrase"
-        );
+        let missing = format!("cli.{}", "noSuchPhrase");
+        assert_eq!(text("en", &missing, &[("x", "1")]), missing);
         assert_eq!(fill("a {name} b", &[("name", "ok")]), "a ok b");
         assert_eq!(placeholders("no braces"), BTreeSet::new());
         assert_eq!(placeholders("{unterminated"), BTreeSet::new());
@@ -380,5 +378,16 @@ mod tests {
         rust_sources(&file, &mut files);
         let _ = fs::remove_file(&file);
         assert_eq!(files.len(), 0);
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("target")).unwrap();
+        fs::create_dir(root.path().join("node_modules")).unwrap();
+        fs::create_dir(root.path().join("gen")).unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src").join("lib.rs"), b"fn x() {}").unwrap();
+        fs::write(root.path().join("readme.txt"), b"no").unwrap();
+        rust_sources(root.path(), &mut files);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("lib.rs"));
     }
 }

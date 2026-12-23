@@ -312,6 +312,8 @@ mod tests {
         );
     }
 
+    // StoredReader takes a Lister, which returns Result.
+    #[allow(clippy::unnecessary_wraps)]
     fn listing(_source: &Source, _options: &OpenOptions, _ctx: &OpContext) -> Result<Vec<Located>> {
         Ok(vec![
             Located {

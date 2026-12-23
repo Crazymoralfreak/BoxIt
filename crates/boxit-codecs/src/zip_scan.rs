@@ -563,6 +563,8 @@ pub(crate) fn directory(found: &[Local], start: u64) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use boxit_core::OpContext;
 
@@ -729,6 +731,13 @@ mod tests {
         let broken = local(b"x.txt", b"y", 0, 0, &truncated_extra, None, None);
         let scanned = scan(&Source::memory("a.zip", broken), &ctx).unwrap();
         assert_eq!(scanned.found.len(), 1);
+
+        // The header names more bytes of the name than the file still has.
+        let mut cut = local(b"short.txt", b"data", 0, 0, &[], None, None);
+        cut[26] = 40;
+        cut.truncate(LOCAL_FIXED + 4);
+        let scanned = scan(&Source::memory("a.zip", cut), &ctx).unwrap();
+        assert_eq!(scanned.found.len(), 0);
     }
 
     fn sample() -> Local {
@@ -775,7 +784,7 @@ mod tests {
             ));
         }
         let scanned = scan(&Source::memory("a.zip", nested), &ctx).unwrap();
-        assert!(scanned.found.is_empty());
+        assert_eq!(scanned.found.len(), 0);
         assert_eq!(scanned.lost.len(), 17);
 
         let mut extra = Vec::new();
@@ -852,10 +861,13 @@ mod tests {
         put16(&mut claimed, 4_000);
         put16(&mut claimed, 0);
         claimed.extend(b"abcd");
-        assert!(scan(&Source::memory("a.zip", claimed), &ctx)
-            .unwrap()
-            .found
-            .is_empty());
+        assert_eq!(
+            scan(&Source::memory("a.zip", claimed), &ctx)
+                .unwrap()
+                .found
+                .len(),
+            0
+        );
 
         let mut zip64 = Vec::new();
         put64(&mut zip64, 9);
@@ -893,7 +905,7 @@ mod tests {
             Some(WIDE32),
         );
         let scanned = scan(&Source::memory("a.zip", partial), &ctx).unwrap();
-        assert!(scanned.found.is_empty());
+        assert_eq!(scanned.found.len(), 0);
         assert_eq!(scanned.lost, [b"part.txt".to_vec()]);
 
         let mut timed = sample();
@@ -912,5 +924,71 @@ mod tests {
         let many = vec![sample(); usize::from(WIDE16)];
         let list = directory(&many, 0);
         assert!(list.windows(4).any(|mark| mark == [b'P', b'K', 6, 6]));
+
+        let mut zip64 = Vec::new();
+        put64(&mut zip64, 5);
+        put64(&mut zip64, u64::MAX);
+        let mut extra = Vec::new();
+        put_field(&mut extra, EXTRA_ZIP64, &zip64);
+        let overflow = local(
+            b"huge.txt",
+            b"hello",
+            0,
+            0,
+            &extra,
+            Some(WIDE32),
+            Some(WIDE32),
+        );
+        let scanned = scan(&Source::memory("a.zip", overflow), &ctx).unwrap();
+        assert_eq!(scanned.found, []);
+
+        let mut cut = local(
+            b"cut.txt",
+            b"hello",
+            0,
+            FLAG_DESCRIPTOR,
+            &[],
+            Some(0),
+            Some(0),
+        );
+        cut.extend(MARK);
+        cut.extend(DESCRIPTOR);
+        cut.extend([0, 0]);
+        let _ = scan(&Source::memory("a.zip", cut), &ctx).unwrap();
+
+        let mut edge = vec![0u8; SCAN_BLOCK];
+        let last = edge.len() - 2;
+        edge[last] = b'P';
+        edge[last + 1] = b'K';
+        assert_eq!(
+            scan(&Source::memory("a.zip", edge), &ctx).unwrap().found,
+            []
+        );
+
+        let mut wide = sample();
+        wide.size = u64::from(WIDE32);
+        wide.packed = u64::from(WIDE32);
+        wide.offset = u64::from(WIDE32);
+        let list = directory(&[wide], 0);
+        assert!(list
+            .windows(2)
+            .any(|mark| mark == EXTRA_ZIP64.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_name_cut_short_after_the_file_was_opened_is_not_an_entry() {
+        let archive = local(b"a.txt", b"hello", 0, 0, &[], None, None);
+        let path = std::env::temp_dir().join(format!("boxit-zip-scan-{}.zip", std::process::id()));
+        fs::write(&path, &archive).unwrap();
+        let source = Source::open(&path).unwrap().without_mapping();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(32)
+            .unwrap();
+        let scanned = scan(&source, &OpContext::silent()).unwrap();
+        assert!(scanned.found.is_empty(), "{scanned:?}");
+        let _ = fs::remove_file(&path);
     }
 }

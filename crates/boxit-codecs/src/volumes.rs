@@ -157,5 +157,6 @@ mod tests {
         {
             assert_eq!(of(Path::new("plain.7z")).unwrap(), None);
         }
+        assert_eq!(of(Path::new("")).unwrap(), None);
     }
 }

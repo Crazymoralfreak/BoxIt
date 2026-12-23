@@ -641,4 +641,12 @@ mod tests {
         }
         assert_eq!(Set::from_name("none"), None);
     }
+
+    #[test]
+    fn a_small_set_is_written_as_a_tree() {
+        let folder = tempfile::tempdir().unwrap();
+        let written = Set::Mixed.write_tree(Scale::Small, folder.path()).unwrap();
+        assert!(written > 0);
+        assert!(folder.path().join(Set::Mixed.name()).is_dir());
+    }
 }

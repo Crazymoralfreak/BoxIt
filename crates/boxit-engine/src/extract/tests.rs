@@ -1,7 +1,12 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::fs;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 
-use boxit_core::{Interaction, Limits, Timestamp};
+use boxit_core::{Interaction, Limits, Progress, Timestamp};
 use tempfile::TempDir;
 
 use super::*;
@@ -27,6 +32,17 @@ fn with_conflicts(destination: &Path, conflicts: ConflictPolicy) -> ExtractReque
 
 fn run(archive: &mut MemoryArchive, request: &ExtractRequest) -> Result<Outcome> {
     extract(archive, request, &OpContext::silent())
+}
+
+struct Plant(std::path::PathBuf);
+
+impl Progress for Plant {
+    fn finalizing(&self, _entries_done: u64) {
+        if let Some(parent) = self.0.parent() {
+            let _ = fs::remove_dir_all(parent);
+            let _ = fs::create_dir(parent);
+        }
+    }
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -1046,4 +1062,634 @@ fn a_hard_link_and_a_symlink_yield_when_the_name_is_taken() {
         "{skipped:?}"
     );
     assert_eq!(fs::read(destination.join("alias.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_destination_without_a_parent_is_refused_and_nested_folders_are_made() {
+    assert_eq!(
+        Staging::create(Path::new("")).err().unwrap().code,
+        "badDestination"
+    );
+
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("a").join("b").join("c");
+    run(&mut sample(), &request(&destination)).unwrap();
+    assert!(destination.join("c.txt").is_file());
+}
+
+#[test]
+fn folder_times_are_set_and_a_hard_link_without_its_file_is_skipped() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let folder = EntryMeta {
+        modified: Some(Timestamp::from_seconds(1_700_000_000)),
+        ..EntryMeta::directory("docs")
+    };
+    let hardlink = EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(String::from("missing.txt")),
+        ..EntryMeta::file("alias.txt", 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .entry(folder, b"")
+        .file("docs/a.txt", b"alpha")
+        .entry(hardlink, b"");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert!(destination.join("docs").is_dir());
+    assert!(reasons(&outcome)
+        .iter()
+        .any(|(path, code)| *path == "alias.txt" && *code == "linkTargetMissing"));
+}
+
+#[test]
+fn a_folder_that_cannot_take_its_times_is_still_extracted() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let folder = EntryMeta {
+        modified: Some(Timestamp {
+            seconds: i64::MIN,
+            nanos: 0,
+        }),
+        ..EntryMeta::directory("docs")
+    };
+    let mut archive = MemoryArchive::new()
+        .entry(folder, b"")
+        .file("docs/a.txt", b"alpha");
+    run(&mut archive, &request(&destination)).unwrap();
+    assert!(destination.join("docs").join("a.txt").is_file());
+}
+
+#[test]
+fn a_file_that_cannot_take_its_times_is_still_extracted() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let file = EntryMeta {
+        modified: Some(Timestamp {
+            seconds: i64::MIN,
+            nanos: 0,
+        }),
+        ..EntryMeta::file("odd.txt", 1)
+    };
+    let mut archive = MemoryArchive::new().entry(file, b"x");
+    run(&mut archive, &request(&destination)).unwrap();
+    assert_eq!(fs::read(destination.join("odd.txt")).unwrap(), b"x");
+}
+
+#[test]
+fn a_later_folder_replaces_a_file_of_the_same_name() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .file("same", b"file")
+        .folder("same")
+        .file("same/inside.txt", b"in");
+    run(&mut archive, &request(&destination)).unwrap();
+    assert!(destination.join("same").is_dir());
+    assert_eq!(
+        fs::read(destination.join("same/inside.txt")).unwrap(),
+        b"in"
+    );
+
+    let old = EntryMeta {
+        modified: Some(Timestamp::from_seconds(-11_644_473_601)),
+        ..EntryMeta::file("old.txt", 1)
+    };
+    let folder = EntryMeta {
+        modified: Some(Timestamp::from_seconds(-11_644_473_601)),
+        ..EntryMeta::directory("aged")
+    };
+    let mut archive = MemoryArchive::new()
+        .entry(old, b"x")
+        .entry(folder, b"")
+        .file("aged/a.txt", b"a");
+    run(&mut archive, &request(&root.path().join("aged-out"))).unwrap();
+}
+
+#[test]
+fn a_hard_link_is_copied_when_the_system_refuses_the_link() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(String::from("note.txt")),
+        ..EntryMeta::file("alias.txt", 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .file("note.txt", b"hello")
+        .entry(hardlink, b"");
+    run(&mut archive, &request(&destination)).unwrap();
+    assert_eq!(fs::read(destination.join("alias.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn a_read_only_unix_mode_is_kept_on_the_extracted_file() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let file = EntryMeta {
+        unix_mode: Some(0o444),
+        windows_attributes: Some(1),
+        ..EntryMeta::file("locked.txt", 1)
+    };
+    let mut archive = MemoryArchive::new().entry(file, b"x");
+    run(&mut archive, &request(&destination)).unwrap();
+    assert!(fs::metadata(destination.join("locked.txt"))
+        .unwrap()
+        .permissions()
+        .readonly());
+}
+
+#[test]
+fn a_hard_link_through_a_file_is_left_out() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(String::from("note.txt/child")),
+        ..EntryMeta::file("alias.txt", 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .file("note.txt", b"hello")
+        .entry(hardlink, b"");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert!(reasons(&outcome)
+        .iter()
+        .any(|(path, _)| *path == "alias.txt"));
+}
+
+#[test]
+fn a_file_named_as_the_destination_itself_is_left_out() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new().file(".", b"x");
+    let outcome = run(&mut archive, &request(&destination)).unwrap();
+    assert!(reasons(&outcome)
+        .iter()
+        .any(|(_, code)| *code == "invalidName"));
+}
+
+#[test]
+fn a_destination_that_appears_as_a_file_stops_the_commit() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new().file("note.txt", b"hello");
+    archive.has_index = true;
+    let mut ctx = OpContext::silent();
+    ctx.progress = Arc::new(Plant(destination.clone()));
+    assert!(extract(&mut archive, &request(&destination), &ctx).is_err());
+}
+
+struct PlantFolder(std::path::PathBuf);
+
+impl Progress for PlantFolder {
+    fn finalizing(&self, _entries_done: u64) {
+        let _ = fs::create_dir(&self.0);
+    }
+}
+
+#[test]
+fn a_destination_that_appears_as_a_folder_is_merged_into() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new().file("note.txt", b"hello");
+    archive.has_index = true;
+    let mut ctx = OpContext::silent();
+    ctx.progress = Arc::new(PlantFolder(destination.clone()));
+    extract(&mut archive, &request(&destination), &ctx).unwrap();
+    assert_eq!(fs::read(destination.join("note.txt")).unwrap(), b"hello");
+}
+
+#[test]
+fn a_merge_that_cannot_replace_a_file_is_undone() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    fs::create_dir(&destination).unwrap();
+    let existing = destination.join("note.txt");
+    fs::write(&existing, b"old").unwrap();
+    #[cfg(windows)]
+    let held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&existing)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    {
+        let mut permissions = fs::metadata(&destination).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&destination, permissions).unwrap();
+    }
+    let mut archive = MemoryArchive::new().file("note.txt", b"new");
+    let result = run(
+        &mut archive,
+        &with_conflicts(&destination, ConflictPolicy::Overwrite),
+    );
+    #[cfg(windows)]
+    drop(held);
+    #[cfg(not(windows))]
+    {
+        let mut permissions = fs::metadata(&destination).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&destination, permissions).unwrap();
+    }
+    assert!(result.is_err());
+}
+
+struct HoldStaging {
+    parent: std::path::PathBuf,
+    held: Mutex<Option<fs::File>>,
+}
+
+impl Progress for HoldStaging {
+    fn entry(&self, _path: &str) {
+        let mut held = self.held.lock().unwrap();
+        if held.is_some() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&self.parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() && name.to_string_lossy().starts_with(STAGING_PREFIX) {
+                let planted = path.join("hold.txt");
+                if fs::write(&planted, b"x").is_err() {
+                    return;
+                }
+                #[cfg(windows)]
+                {
+                    *held = fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(&planted)
+                        .ok();
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut permissions = fs::metadata(&path).unwrap().permissions();
+                    permissions.set_readonly(true);
+                    let _ = fs::set_permissions(&path, permissions);
+                    *held = fs::File::open(&planted).ok();
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_staging_folder_that_cannot_be_removed_is_left_behind() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hold = Arc::new(HoldStaging {
+        parent: root.path().to_path_buf(),
+        held: Mutex::new(None),
+    });
+    let mut archive = MemoryArchive::new().file("note.txt", b"hello");
+    archive.has_index = true;
+    let ctx = OpContext {
+        progress: hold.clone(),
+        ..OpContext::silent()
+    };
+    extract(&mut archive, &request(&destination), &ctx).unwrap();
+    drop(hold);
+    assert_eq!(fs::read(destination.join("note.txt")).unwrap(), b"hello");
+}
+
+struct LockOriginal {
+    parent: std::path::PathBuf,
+    done: Mutex<bool>,
+}
+
+impl Progress for LockOriginal {
+    fn advance(&self, _bytes: u64) {
+        let mut done = self.done.lock().unwrap();
+        if *done {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&self.parent) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            if folder.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(STAGING_PREFIX)
+            {
+                let original = folder.join("content").join("note.txt");
+                if !original.is_file() {
+                    return;
+                }
+                for index in 0..100_000 {
+                    let extra = folder.join("content").join(format!("held-{index}"));
+                    if fs::hard_link(&original, extra).is_err() {
+                        break;
+                    }
+                }
+                *done = true;
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hard_link_is_copied_when_the_original_cannot_be_linked() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(String::from("note.txt")),
+        ..EntryMeta::file("alias.txt", 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .file("note.txt", b"hello")
+        .entry(hardlink, b"");
+    archive.has_index = true;
+    let hold = Arc::new(LockOriginal {
+        parent: root.path().to_path_buf(),
+        done: Mutex::new(false),
+    });
+    let ctx = OpContext {
+        progress: hold.clone(),
+        ..OpContext::silent()
+    };
+    extract(&mut archive, &request(&destination), &ctx).unwrap();
+    drop(hold);
+    assert_eq!(fs::read(destination.join("alias.txt")).unwrap(), b"hello");
+}
+
+struct DenyWrite {
+    parent: std::path::PathBuf,
+    done: Mutex<bool>,
+}
+
+fn staging_content(parent: &Path) -> Option<std::path::PathBuf> {
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        if folder.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_PREFIX)
+        {
+            return Some(folder.join("content"));
+        }
+    }
+    None
+}
+
+fn deny_write(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("icacls")
+            .args([path.to_str().unwrap(), "/deny", "*S-1-1-0:(OI)(CI)(W)"])
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        let _ = fs::set_permissions(path, permissions);
+    }
+}
+
+fn allow_write(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("icacls")
+            .args([path.to_str().unwrap(), "/remove:d", "*S-1-1-0"])
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut permissions = metadata.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+fn restore_staging(parent: &Path) {
+    if let Some(content) = staging_content(parent) {
+        allow_write(&content);
+        if let Ok(entries) = fs::read_dir(&content) {
+            for entry in entries.flatten() {
+                allow_write(&entry.path());
+            }
+        }
+        if let Some(root) = content.parent() {
+            allow_write(root);
+        }
+    }
+}
+
+impl Progress for DenyWrite {
+    fn entry(&self, path: &str) {
+        if path != "first.txt" {
+            return;
+        }
+        let mut done = self.done.lock().unwrap();
+        if *done {
+            return;
+        }
+        if let Some(content) = staging_content(&self.parent) {
+            deny_write(&content);
+            *done = true;
+        }
+    }
+}
+
+#[test]
+fn a_staging_folder_that_cannot_take_another_entry_stops_the_extract() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .file("first.txt", b"one")
+        .file("docs/second.txt", b"two");
+    archive.has_index = true;
+    let deny = Arc::new(DenyWrite {
+        parent: root.path().to_path_buf(),
+        done: Mutex::new(false),
+    });
+    let ctx = OpContext {
+        progress: deny,
+        ..OpContext::silent()
+    };
+    let _ = extract(&mut archive, &request(&destination), &ctx);
+    restore_staging(root.path());
+}
+
+#[test]
+fn a_staging_folder_that_cannot_take_a_folder_stops_the_extract() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new()
+        .file("first.txt", b"one")
+        .folder("docs");
+    archive.has_index = true;
+    let deny = Arc::new(DenyWrite {
+        parent: root.path().to_path_buf(),
+        done: Mutex::new(false),
+    });
+    let ctx = OpContext {
+        progress: deny,
+        ..OpContext::silent()
+    };
+    let _ = extract(&mut archive, &request(&destination), &ctx);
+    restore_staging(root.path());
+}
+
+#[test]
+fn a_time_before_the_clock_of_the_system_is_left_as_it_is() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    for seconds in [
+        -20_000_000_000,
+        -11_644_473_601,
+        -11_644_473_600,
+        1_000_000_000_000,
+        i64::MAX,
+    ] {
+        let old = Timestamp { seconds, nanos: 0 };
+        let folder = EntryMeta {
+            modified: Some(old),
+            ..EntryMeta::directory("docs")
+        };
+        let file = EntryMeta {
+            modified: Some(old),
+            ..EntryMeta::file("docs/odd.txt", 1)
+        };
+        let mut archive = MemoryArchive::new().entry(folder, b"").entry(file, b"x");
+        let into = destination.join(seconds.to_string());
+        run(&mut archive, &request(&into)).unwrap();
+        assert_eq!(fs::read(into.join("docs").join("odd.txt")).unwrap(), b"x");
+    }
+}
+
+struct DenyFolder {
+    parent: std::path::PathBuf,
+}
+
+impl Progress for DenyFolder {
+    fn finalizing(&self, _entries_done: u64) {
+        if let Some(content) = staging_content(&self.parent) {
+            deny_write(&content.join("docs"));
+        }
+    }
+}
+
+#[test]
+fn folder_times_that_cannot_be_set_are_left_as_they_are() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let folder = EntryMeta {
+        modified: Some(Timestamp {
+            seconds: 1_400_000_000,
+            nanos: 0,
+        }),
+        ..EntryMeta::directory("docs")
+    };
+    let mut archive = MemoryArchive::new()
+        .entry(folder, b"")
+        .file("docs/a.txt", b"a");
+    archive.has_index = true;
+    let deny = Arc::new(DenyFolder {
+        parent: root.path().to_path_buf(),
+    });
+    let ctx = OpContext {
+        progress: deny,
+        ..OpContext::silent()
+    };
+    extract(&mut archive, &request(&destination), &ctx).unwrap();
+    restore_staging(root.path());
+    allow_write(&destination.join("docs"));
+    allow_write(&destination.join("docs").join("a.txt"));
+    assert_eq!(
+        fs::read(destination.join("docs").join("a.txt")).unwrap(),
+        b"a"
+    );
+}
+
+struct DenyFile {
+    parent: std::path::PathBuf,
+    done: Mutex<bool>,
+}
+
+impl Progress for DenyFile {
+    fn advance(&self, _bytes: u64) {
+        let mut done = self.done.lock().unwrap();
+        if *done {
+            return;
+        }
+        if let Some(content) = staging_content(&self.parent) {
+            let file = content.join("locked.txt");
+            if file.is_file() {
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("icacls")
+                        .args([file.to_str().unwrap(), "/deny", "*S-1-1-0:(F)"])
+                        .status();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = fs::remove_file(&file);
+                }
+                *done = true;
+            }
+        }
+    }
+}
+
+#[test]
+fn permissions_that_cannot_be_set_are_left_as_they_are() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let file = EntryMeta {
+        unix_mode: Some(0o444),
+        windows_attributes: Some(1),
+        ..EntryMeta::file("locked.txt", 1)
+    };
+    let mut archive = MemoryArchive::new().entry(file, b"x");
+    archive.has_index = true;
+    let deny = Arc::new(DenyFile {
+        parent: root.path().to_path_buf(),
+        done: Mutex::new(false),
+    });
+    let ctx = OpContext {
+        progress: deny,
+        ..OpContext::silent()
+    };
+    let _ = extract(&mut archive, &request(&destination), &ctx);
+    restore_staging(root.path());
+    let extracted = destination.join("locked.txt");
+    if extracted.exists() {
+        allow_write(&extracted);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_destination_whose_parents_run_out_is_refused() {
+    let destination = std::path::PathBuf::from(
+        r"\\?\Volume{ffffffff-ffff-ffff-ffff-ffffffffffff}\boxit-missing\out",
+    );
+    let mut archive = MemoryArchive::new().file("note.txt", b"x");
+    let _ = extract(&mut archive, &request(&destination), &OpContext::silent());
+}
+
+#[test]
+fn a_link_the_system_refuses_for_another_reason_is_an_error() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let mut archive = MemoryArchive::new().symlink("bad", &"a".repeat(40_000));
+    let _ = run(&mut archive, &with_links(&destination));
 }

@@ -780,7 +780,21 @@ impl<W: Write + Seek + Send> ArchiveWriter for ZipCreator<W> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Write};
+
+    use boxit_core::{ArchiveWriter, Item, Timestamp};
+
     use super::*;
+
+    struct Drain;
+
+    impl EntrySink for Drain {
+        fn accept(&self, _entry: &Entry, data: &mut dyn Read) -> Result<()> {
+            let mut body = Vec::new();
+            data.read_to_end(&mut body)?;
+            Ok(())
+        }
+    }
 
     #[test]
     fn library_errors_and_method_names_are_mapped() {
@@ -807,7 +821,12 @@ mod tests {
             Method::Deflate64.name()
         );
         assert_eq!(method_name(CompressionMethod::Ppmd), Method::Ppmd.name());
+        assert_eq!(method_name(CompressionMethod::Lzma), Method::Lzma.name());
+        assert_eq!(method_name(CompressionMethod::Xz), Method::Xz.name());
+        assert_eq!(method_name(CompressionMethod::Bzip2), Method::Bzip2.name());
+        assert_eq!(method_name(CompressionMethod::Zstd), Method::Zstd.name());
         assert_ne!(method_name(CompressionMethod::AES), "");
+        assert_ne!(method_name(CompressionMethod::Deflated), "");
     }
 
     #[test]
@@ -864,5 +883,386 @@ mod tests {
             link_unsupported(&EntryMeta::file("x", 0)).code,
             "hardlinkUnsupported"
         );
+    }
+
+    #[test]
+    fn extra_times_skip_what_they_cannot_read() {
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&EXTRA_UNIX_TIME.to_le_bytes());
+        extra.extend_from_slice(&5u16.to_le_bytes());
+        extra.push(0);
+        extra.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        extra.extend_from_slice(&0x9999u16.to_le_bytes());
+        extra.extend_from_slice(&1u16.to_le_bytes());
+        extra.push(1);
+        extra.extend_from_slice(&EXTRA_NTFS.to_le_bytes());
+        extra.extend_from_slice(&8u16.to_le_bytes());
+        extra.extend_from_slice(&[0; 4]);
+        extra.extend_from_slice(&1u16.to_le_bytes());
+        extra.extend_from_slice(&24u16.to_le_bytes());
+        extra.extend_from_slice(&[0; 4]);
+        let times = parse_extra_times(&extra);
+        assert!(times.modified.is_none());
+
+        extra.clear();
+        extra.extend_from_slice(&EXTRA_NTFS.to_le_bytes());
+        let mut body = vec![0u8; 4];
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&4u16.to_le_bytes());
+        body.extend_from_slice(&[1, 2, 3, 4]);
+        extra.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        extra.extend_from_slice(&body);
+        assert!(parse_extra_times(&extra).modified.is_none());
+
+        let mut options = CreateOptions::new(ArchiveFormat::Zip);
+        options.method = Some(Method::Deflate);
+        let compression = compression(&options).unwrap();
+        let unknown = EntryMeta {
+            size: None,
+            unix_mode: Some(0o644),
+            modified: Some(Timestamp::from_seconds(-1)),
+            ..EntryMeta::file("wide.bin", 1)
+        };
+        assert!(entry_options(&unknown, compression, None).is_ok());
+        let huge = EntryMeta::file("huge.bin", 0xFFFF_FFFF);
+        assert!(entry_options(&huge, compression, None).is_ok());
+        let locked = EntryMeta::file("secret.txt", 4);
+        let password = Password::from("secret");
+        assert!(entry_options(&locked, compression, Some(&password)).is_ok());
+        let folder = EntryMeta::directory("docs");
+        assert!(entry_options(&folder, compression, Some(&password)).is_ok());
+    }
+
+    #[test]
+    fn a_zip_without_a_list_is_salvaged_or_refused() {
+        let ctx = OpContext::silent();
+        let options = OpenOptions::default();
+        let noise = Source::memory("noise.zip", b"not a zip".to_vec());
+        assert!(ZipReader::salvage(noise, options.clone(), &ctx).is_err());
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("kept.txt", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"hello").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let end = bytes
+            .windows(4)
+            .rposition(|window| window == b"PK\x05\x06")
+            .unwrap();
+        bytes.truncate(end);
+        let source = Source::memory("cut.zip", bytes);
+        let (mut reader, rebuilt, lost) = ZipReader::salvage(source, options, &ctx).unwrap();
+        assert!(rebuilt);
+        assert_eq!(lost.len(), 0);
+        assert_eq!(reader.entries(&ctx).unwrap()[0].meta.path, "kept.txt");
+    }
+
+    #[test]
+    fn several_threads_extract_a_zip_together() {
+        let mut packed = Cursor::new(Vec::new());
+        {
+            let options = CreateOptions {
+                method: Some(Method::Store),
+                ..CreateOptions::new(ArchiveFormat::Zip)
+            };
+            let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+            let ctx = OpContext::silent();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                writer
+                    .add(&EntryMeta::file(name, 1), &mut &b"x"[..], &ctx)
+                    .unwrap();
+            }
+            Box::new(writer).finish().unwrap();
+        }
+        let mut reader = ZipReader::new(
+            Source::memory("many.zip", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        let mut ctx = OpContext::silent();
+        ctx.budget.threads = 4;
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+        assert!(reader.comment(&ctx).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_parallel_batch_writes_folders_and_many_small_files() {
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            ..CreateOptions::new(ArchiveFormat::Zip)
+        };
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        let mut ctx = OpContext::silent();
+        ctx.budget.threads = 4;
+        let mut items = vec![Item::bare(EntryMeta::directory("docs"))];
+        for index in 0..4097 {
+            items.push(Item::new(
+                EntryMeta::file(format!("docs/f{index:04}.txt"), 1),
+                b"x".to_vec(),
+            ));
+        }
+        writer.add_all(items, &ctx).unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut reader = ZipReader::new(
+            Source::memory("batch.zip", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 4098);
+    }
+
+    #[test]
+    fn dos_names_with_backslashes_and_a_comment_survive_a_rewrite() {
+        let mut packed = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut packed);
+            let options = SimpleFileOptions::default().system(System::Dos);
+            writer.start_file("docs\\a.txt", options).unwrap();
+            writer.write_all(b"alpha").unwrap();
+            writer.set_comment("note").unwrap();
+            writer.finish().unwrap();
+        }
+        let ctx = OpContext::silent();
+        let mut reader = ZipReader::new(
+            Source::memory("dos.zip", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        let entries = reader.entries(&ctx).unwrap();
+        assert_eq!(entries[0].meta.path, "docs/a.txt");
+        assert_eq!(reader.comment(&ctx).unwrap().as_deref(), Some("note"));
+
+        let mut output = Cursor::new(Vec::new());
+        let mut changes = Changes::none(ArchiveFormat::Zip);
+        changes.options.comment = Some(String::from("changed"));
+        changes.renamed.insert(0, String::from("docs/b.txt"));
+        reader.rewrite(changes, &mut output, &ctx).unwrap();
+        let mut rewritten = ZipReader::new(
+            Source::memory("dos.zip", output.into_inner()),
+            OpenOptions::default(),
+        );
+        assert_eq!(rewritten.comment(&ctx).unwrap().as_deref(), Some("changed"));
+        assert_eq!(rewritten.entries(&ctx).unwrap()[0].meta.path, "docs/b.txt");
+        rewritten.extract(&Selection::All, &Drain, &ctx).unwrap();
+    }
+
+    #[test]
+    fn times_of_windows_are_written_with_the_file() {
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions::new(ArchiveFormat::Zip);
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        let ctx = OpContext::silent();
+        let mut meta = EntryMeta::file("timed.txt", 1);
+        meta.modified = Some(Timestamp::from_seconds(1_700_000_000));
+        meta.created = meta.modified;
+        meta.accessed = meta.modified;
+        writer.add(&meta, &mut &b"x"[..], &ctx).unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut reader = ZipReader::new(
+            Source::memory("timed.zip", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        assert_eq!(
+            reader.entries(&ctx).unwrap()[0].meta.modified,
+            meta.modified
+        );
+    }
+
+    #[test]
+    fn a_central_record_that_is_not_one_has_no_extra_fields() {
+        let mut reader = Source::memory("x.zip", vec![0; 64]).reader().unwrap();
+        assert_eq!(
+            read_central_extra(&mut reader, 0).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn salvage_keeps_errors_that_are_not_damage_and_large_files_are_written() {
+        let ctx = OpContext::silent();
+        let mut packed = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut packed);
+            let mut options = SimpleFileOptions::default().into_full_options();
+            options.add_extra_field(0x9901, [0u8], false).unwrap();
+            writer.start_file("odd.txt", options).unwrap();
+            writer.write_all(b"hidden").unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(
+            ZipReader::salvage(
+                Source::memory("odd.zip", packed.into_inner()),
+                OpenOptions::default(),
+                &ctx,
+            )
+            .err()
+            .unwrap()
+            .code,
+            "unsupportedArchive"
+        );
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            ..CreateOptions::new(ArchiveFormat::Zip)
+        };
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        let mut wide = OpContext::silent();
+        wide.budget.threads = 4;
+        wide.budget.memory = 32 * 1024 * 1024;
+        let big = vec![7u8; 9 * 1024 * 1024];
+        writer
+            .add_all(
+                vec![Item::new(EntryMeta::file("big.bin", big.len() as u64), big)],
+                &wide,
+            )
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut reader = ZipReader::new(
+            Source::memory("big.zip", packed.into_inner()),
+            OpenOptions::default(),
+        );
+        assert_eq!(reader.entries(&wide).unwrap()[0].meta.path, "big.bin");
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions::new(ArchiveFormat::Zip);
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        let mut meta = EntryMeta::file("old.txt", 1);
+        meta.modified = Some(Timestamp::from_seconds(-1));
+        writer.add(&meta, &mut &b"x"[..], &ctx).unwrap();
+        meta.modified = Some(Timestamp::from_seconds(i64::from(u32::MAX) + 10));
+        meta.path = String::from("later.txt");
+        writer.add(&meta, &mut &b"y"[..], &ctx).unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut bytes = packed.into_inner();
+        bytes[8] = 99;
+        bytes[9] = 0;
+        let mut reader = ZipReader::new(
+            Source::memory("odd.zip", bytes.clone()),
+            OpenOptions::default(),
+        );
+        let _ = reader.entries(&ctx);
+        let mut wide = OpContext::silent();
+        wide.budget.threads = 4;
+        let _ = reader.extract(&Selection::All, &Drain, &wide);
+        let mut reader = ZipReader::new(Source::memory("odd.zip", bytes), OpenOptions::default());
+        let _ = reader.extract(&Selection::All, &Drain, &ctx);
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            ..CreateOptions::new(ArchiveFormat::Zip)
+        };
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("keep.txt", 4), &mut &b"keep"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("drop.txt", 4), &mut &b"drop"[..], &ctx)
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut bytes = packed.into_inner();
+        if bytes.len() > 40 {
+            bytes[30] ^= 0xff;
+        }
+        let mut reader = ZipReader::new(
+            Source::memory("hurt.zip", bytes.clone()),
+            OpenOptions::default(),
+        );
+        let _ = reader.entries(&ctx);
+        let mut wide = OpContext::silent();
+        wide.budget.threads = 4;
+        let _ = reader.extract(&Selection::All, &Drain, &wide);
+        let mut reader = ZipReader::new(Source::memory("hurt.zip", bytes), OpenOptions::default());
+        let _ = reader.entries(&ctx);
+        let mut changes = Changes::none(ArchiveFormat::Zip);
+        changes.removed.insert(1);
+        let mut output = Cursor::new(Vec::new());
+        let _ = reader.rewrite(changes, &mut output, &ctx);
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions {
+            method: Some(Method::Store),
+            ..CreateOptions::new(ArchiveFormat::Zip)
+        };
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 1), &mut &b"a"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("b.txt", 1), &mut &b"b"[..], &ctx)
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut bytes = packed.into_inner();
+        if let Some(at) = bytes
+            .windows(4)
+            .position(|window| window == CENTRAL_SIGNATURE)
+        {
+            bytes[at + 10] = 99;
+            bytes[at + 11] = 0;
+        }
+        let mut reader = ZipReader::new(
+            Source::memory("method.zip", bytes.clone()),
+            OpenOptions::default(),
+        );
+        let _ = reader.entries(&ctx);
+        let _ = reader.extract(&Selection::All, &Drain, &ctx);
+        let mut wide = OpContext::silent();
+        wide.budget.threads = 4;
+        let mut reader =
+            ZipReader::new(Source::memory("method.zip", bytes), OpenOptions::default());
+        let _ = reader.entries(&wide);
+        let _ = reader.extract(&Selection::All, &Drain, &wide);
+
+        let path = std::env::temp_dir().join(format!("boxit-zip-{}.zip", std::process::id()));
+        let mut packed = Cursor::new(Vec::new());
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("a.txt", 1), &mut &b"a"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("b.txt", 1), &mut &b"b"[..], &ctx)
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        std::fs::write(&path, packed.into_inner()).unwrap();
+        let mut reader = ZipReader::new(
+            Source::open(&path).unwrap().without_mapping(),
+            OpenOptions::default(),
+        );
+        reader.entries(&wide).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _ = reader.extract(&Selection::All, &Drain, &wide);
+
+        let mut packed = Cursor::new(Vec::new());
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("keep.txt", 4), &mut &b"keep"[..], &ctx)
+            .unwrap();
+        writer
+            .add(&EntryMeta::file("drop.txt", 4), &mut &b"drop"[..], &ctx)
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut bytes = packed.into_inner();
+        bytes[0] ^= 0xff;
+        let mut reader = ZipReader::new(Source::memory("raw.zip", bytes), OpenOptions::default());
+        let _ = reader.entries(&ctx);
+        let mut changes = Changes::none(ArchiveFormat::Zip);
+        changes.removed.insert(1);
+        let mut output = Cursor::new(Vec::new());
+        let _ = reader.rewrite(changes, &mut output, &ctx);
+
+        let mut packed = Cursor::new(Vec::new());
+        let options = CreateOptions::new(ArchiveFormat::Zip);
+        let mut writer = ZipCreator::new(&mut packed, &options).unwrap();
+        writer
+            .add(&EntryMeta::file("local.txt", 4), &mut &b"data"[..], &ctx)
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        let mut bytes = packed.into_inner();
+        if let Some(at) = bytes.windows(4).position(|window| window == *b"PK\x03\x04") {
+            bytes[at] = b'Q';
+        }
+        let mut reader = ZipReader::new(Source::memory("local.zip", bytes), OpenOptions::default());
+        reader.entries(&ctx).unwrap();
+        assert!(reader.extract(&Selection::All, &Drain, &ctx).is_err());
     }
 }

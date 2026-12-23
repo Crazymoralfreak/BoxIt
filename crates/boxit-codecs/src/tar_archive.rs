@@ -715,5 +715,181 @@ mod tests {
         assert_eq!(exact.read(&mut out).unwrap(), 2);
         assert_eq!(exact.read(&mut out[2..]).unwrap(), 3);
         assert_eq!(&out, b"ab\0\0\0");
+
+        let mut exact = Exact {
+            data: &mut &b"ab"[..],
+            left: 5,
+            ended: false,
+        };
+        let mut byte = [0u8; 1];
+        assert_eq!(exact.read(&mut byte).unwrap(), 1);
+        assert_eq!(exact.read(&mut byte).unwrap(), 1);
+        assert_eq!(exact.read(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [0]);
+        assert_eq!(exact.read(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [0]);
+    }
+
+    struct Drain;
+
+    impl EntrySink for Drain {
+        fn accept(&self, _entry: &Entry, data: &mut dyn Read) -> Result<()> {
+            io::copy(data, &mut io::sink())?;
+            Ok(())
+        }
+    }
+
+    struct Fail;
+    impl EntrySink for Fail {
+        fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+            Err(Error::new("io"))
+        }
+    }
+
+    struct Tiny;
+    impl EntrySink for Tiny {
+        fn accept(&self, _entry: &Entry, data: &mut dyn Read) -> Result<()> {
+            let mut byte = [0u8; 1];
+            while data.read(&mut byte)? > 0 {}
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pax_times_unknown_kinds_and_a_cut_file_are_told_apart() {
+        let ctx = OpContext::silent();
+        let mut builder = Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([
+                ("mtime", b"1700000000.5".as_slice()),
+                ("atime", b"1700000001".as_slice()),
+                ("LIBARCHIVE.creationtime", b"1700000002".as_slice()),
+            ])
+            .unwrap();
+        let mut header = Header::new_ustar();
+        header.set_path("timed.txt").unwrap();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(1);
+        header.set_cksum();
+        builder.append(&header, &b"x"[..]).unwrap();
+
+        let mut fifo = Header::new_ustar();
+        fifo.set_path("pipe").unwrap();
+        fifo.set_entry_type(EntryType::Fifo);
+        fifo.set_mode(0o644);
+        fifo.set_size(0);
+        fifo.set_cksum();
+        builder.append(&fifo, io::empty()).unwrap();
+
+        let mut folder = Header::new_ustar();
+        folder.set_path("docs/").unwrap();
+        folder.set_entry_type(EntryType::Directory);
+        folder.set_mode(0o755);
+        folder.set_size(0);
+        folder.set_cksum();
+        builder.append(&folder, io::empty()).unwrap();
+        let bytes = builder.into_inner().unwrap();
+
+        let got = listed(bytes.clone(), OpenOptions::default());
+        assert_eq!(got[0].meta.path, "timed.txt");
+        assert!(got[0].meta.modified.is_some());
+        assert!(got[0].meta.accessed.is_some());
+        assert!(got[0].meta.created.is_some());
+        assert!(got.iter().any(|entry| entry.meta.path.starts_with("docs")));
+
+        let mut reader =
+            TarReader::new(Source::memory("a.tar", bytes), None, OpenOptions::default());
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+
+        let mut cut = written(&[EntryMeta::file("long.bin", 40)]);
+        cut.truncate(512 + 8);
+        let error = TarReader::new(Source::memory("cut.tar", cut), None, OpenOptions::default())
+            .entries(&ctx)
+            .unwrap_err();
+        assert_eq!(error.code, "truncated");
+
+        let mut broken = Builder::new(Vec::new());
+        let mut pax = Header::new_ustar();
+        pax.set_entry_type(EntryType::XHeader);
+        pax.set_size(8);
+        pax.set_cksum();
+        broken.append(&pax, &b"5 \xff=1\n"[..]).unwrap();
+        let mut file = Header::new_ustar();
+        file.set_path("ok.txt").unwrap();
+        file.set_entry_type(EntryType::Regular);
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.set_cksum();
+        broken.append(&file, &b"x"[..]).unwrap();
+        let got = listed(broken.into_inner().unwrap(), OpenOptions::default());
+        assert_eq!(got[0].meta.path, "ok.txt");
+
+        let mut valued = Builder::new(Vec::new());
+        valued
+            .append_pax_extensions([("mtime", &[0xff][..])])
+            .unwrap();
+        let mut file = Header::new_ustar();
+        file.set_path("valued.txt").unwrap();
+        file.set_entry_type(EntryType::Regular);
+        file.set_mode(0o644);
+        file.set_size(1);
+        file.set_cksum();
+        valued.append(&file, &b"x"[..]).unwrap();
+        let got = listed(valued.into_inner().unwrap(), OpenOptions::default());
+        assert_eq!(got[0].meta.path, "valued.txt");
+
+        let mut sparse = vec![0u8; 512];
+        sparse[..10].copy_from_slice(b"sparse.bin");
+        sparse[100..108].copy_from_slice(b"0000644\0");
+        sparse[108..116].copy_from_slice(b"0000000\0");
+        sparse[116..124].copy_from_slice(b"0000000\0");
+        sparse[124..136].copy_from_slice(b"00000000004\0");
+        sparse[136..148].copy_from_slice(b"00000000000\0");
+        sparse[156] = b'S';
+        sparse[257..265].copy_from_slice(b"ustar  \0");
+        sparse[386..398].copy_from_slice(b"00000000000\0");
+        sparse[398..410].copy_from_slice(b"00000000004\0");
+        sparse[482] = 0;
+        sparse[483..495].copy_from_slice(b"00000000004\0");
+        sparse[148..156].copy_from_slice(b"        ");
+        let sum: u32 = sparse.iter().map(|byte| u32::from(*byte)).sum();
+        let checksum = format!("{sum:06o}\0 ");
+        sparse[148..156].copy_from_slice(checksum.as_bytes());
+        sparse.extend(b"data");
+        sparse.resize(sparse.len() + 508, 0);
+        sparse.extend([0u8; 1024]);
+        let bytes = sparse;
+        let got = listed(bytes.clone(), OpenOptions::default());
+        assert_eq!(got[0].meta.path, "sparse.bin");
+        let mut reader =
+            TarReader::new(Source::memory("a.tar", bytes), None, OpenOptions::default());
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+
+        let bytes = written(&[EntryMeta::file("a.txt", 4)]);
+        let mut reader =
+            TarReader::new(Source::memory("a.tar", bytes), None, OpenOptions::default());
+        assert!(reader.extract(&Selection::All, &Fail, &ctx).is_err());
+
+        let mut cut = written(&[EntryMeta::file("long.bin", 40)]);
+        cut.truncate(512 + 8);
+        let mut reader = TarReader::new(
+            Source::memory("cut.tar", cut.clone()),
+            None,
+            OpenOptions::default(),
+        );
+        assert!(reader.extract(&Selection::All, &Drain, &ctx).is_err());
+
+        let mut reader =
+            TarReader::new(Source::memory("cut.tar", cut), None, OpenOptions::default());
+        let _ = reader.extract(&Selection::All, &Tiny, &ctx);
+
+        let bytes = written(&[EntryMeta::file("tiny.txt", 4)]);
+        let mut reader = TarReader::new(
+            Source::memory("tiny.tar", bytes),
+            None,
+            OpenOptions::default(),
+        );
+        reader.extract(&Selection::All, &Tiny, &ctx).unwrap();
     }
 }

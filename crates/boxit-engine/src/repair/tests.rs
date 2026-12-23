@@ -177,6 +177,7 @@ fn a_whole_archive_is_written_again() {
         .unwrap();
         assert_eq!(repaired.lost_total, 0, "{name}");
         assert!(!repaired.rebuilt, "{name}");
+        assert!(repaired.folders >= 1, "{repaired:?}");
         let out = root.path().join(format!("out-{name}"));
         unpacked(&destination, &out);
         assert_eq!(tree(&out.join("set")), tree(&folder), "{name}");
@@ -298,4 +299,217 @@ fn a_missing_archive_is_named_in_the_error() {
         beside(Path::new("archive")),
         PathBuf::from("archive.repaired.zip")
     );
+}
+
+#[test]
+fn repair_refuses_to_write_over_the_damaged_file_and_a_lost_7z_list() {
+    let root = TempDir::new().unwrap();
+    let (archive, _) = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let error = repair(
+        &request(&archive, &archive),
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "repairOverItself");
+
+    let (seven, _) = packed(
+        root.path(),
+        "notes.7z",
+        CreateOptions::new(ArchiveFormat::SevenZ),
+    );
+    let mut bytes = fs::read(&seven).unwrap();
+    let cut = bytes.len().saturating_sub(24);
+    bytes.truncate(cut);
+    fs::write(&seven, bytes).unwrap();
+    let destination = root.path().join("fixed.7z");
+    let error = repair(
+        &request(&seven, &destination),
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error.code.as_str(), "listLost" | "damaged" | "truncated"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_zip_that_lost_some_files_is_repaired_in_part() {
+    let root = TempDir::new().unwrap();
+    let (archive, _) = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let mut bytes = fs::read(&archive).unwrap();
+    let mark = b"BREAK-THIS-FILE-MARKER";
+    let place = bytes
+        .windows(mark.len())
+        .position(|window| window == mark)
+        .unwrap();
+    bytes[place] ^= 0x01;
+    // Drop the list at the end so salvage has to rebuild it and name lost files.
+    if let Some(end) = bytes.windows(4).rposition(|window| window == b"PK\x05\x06") {
+        bytes.truncate(end);
+    }
+    fs::write(&archive, bytes).unwrap();
+    let destination = root.path().join("fixed.zip");
+    match repair(
+        &request(&archive, &destination),
+        OpenOptions::default(),
+        &OpContext::silent(),
+    ) {
+        Ok(repaired) => {
+            assert!(repaired.files >= 1);
+            assert!(destination.is_file());
+        }
+        Err(error) => assert_eq!(error.code, "nothingRecovered"),
+    }
+}
+
+#[test]
+fn a_zip_that_lost_a_file_names_what_was_cut_short() {
+    let root = TempDir::new().unwrap();
+    let (archive, _) = packed(root.path(), "notes.zip", stored(ArchiveFormat::Zip));
+    let mut bytes = fs::read(&archive).unwrap();
+    if let Some(end) = bytes.windows(4).rposition(|window| window == b"PK\x05\x06") {
+        bytes.truncate(end);
+    }
+    // Cut the last stored file in the middle of its data so salvage names it.
+    let mark = b"a short note that is whole";
+    let place = bytes
+        .windows(mark.len())
+        .position(|window| window == mark)
+        .unwrap();
+    bytes.truncate(place + 8);
+    fs::write(&archive, bytes).unwrap();
+    let destination = root.path().join("fixed.zip");
+    let repaired = repair(
+        &request(&archive, &destination),
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(repaired.files >= 1, "{repaired:?}");
+    assert!(repaired.lost_total >= 1, "{repaired:?}");
+    assert!(
+        repaired
+            .lost
+            .iter()
+            .any(|lost| lost.path.ends_with("note.txt")),
+        "{repaired:?}"
+    );
+    assert!(repaired.folders >= 1, "{repaired:?}");
+}
+
+#[test]
+fn a_7z_whose_names_are_locked_is_not_repaired_without_the_password() {
+    let root = TempDir::new().unwrap();
+    let options = CreateOptions {
+        password: Some(Password::from("open sesame")),
+        encrypt_names: true,
+        ..stored(ArchiveFormat::SevenZ)
+    };
+    let (archive, _) = packed(root.path(), "secret.7z", options);
+    let destination = root.path().join("fixed.7z");
+    let error = repair(
+        &request(&archive, &destination),
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error.code.as_str(),
+            "passwordRequired" | "wrongPassword" | "listLost" | "damaged"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_7z_with_the_wrong_password_leaves_the_locked_files_unchecked() {
+    let root = TempDir::new().unwrap();
+    let options = CreateOptions {
+        password: Some(Password::from("open sesame")),
+        ..stored(ArchiveFormat::SevenZ)
+    };
+    let (archive, _) = packed(root.path(), "locked.7z", options);
+    let destination = root.path().join("fixed.7z");
+    let repaired = repair(
+        &request(&archive, &destination),
+        OpenOptions {
+            password: Some(Password::from("wrong")),
+            ..OpenOptions::default()
+        },
+        &OpContext::silent(),
+    );
+    match repaired {
+        Ok(repaired) => assert!(repaired.unchecked > 0 || repaired.files > 0),
+        Err(error) => assert!(
+            matches!(
+                error.code.as_str(),
+                "wrongPassword" | "passwordRequired" | "nothingRecovered" | "damaged"
+            ),
+            "{error}"
+        ),
+    }
+}
+
+#[test]
+fn a_rar_that_needs_a_password_is_repaired_as_far_as_it_opens() {
+    let root = TempDir::new().unwrap();
+    let archive = root.path().join("locked.rar");
+    fs::write(
+        &archive,
+        include_bytes!("../../../boxit-codecs/fixtures/rar4-locked.rar"),
+    )
+    .unwrap();
+    let destination = root.path().join("fixed.rar");
+    let repaired = repair(
+        &request(&archive, &destination),
+        OpenOptions::default(),
+        &OpContext::silent(),
+    );
+    match repaired {
+        Ok(repaired) => {
+            assert!(repaired.unchecked > 0 || repaired.files > 0 || repaired.lost_total > 0);
+        }
+        Err(error) => assert!(
+            matches!(
+                error.code.as_str(),
+                "wrongPassword"
+                    | "passwordRequired"
+                    | "nothingRecovered"
+                    | "damaged"
+                    | "cannotRepair"
+            ),
+            "{error}"
+        ),
+    }
+
+    let destination = root.path().join("wrong.rar");
+    let repaired = repair(
+        &request(&archive, &destination),
+        OpenOptions {
+            password: Some(Password::from("wrong")),
+            ..OpenOptions::default()
+        },
+        &OpContext::silent(),
+    );
+    match repaired {
+        Ok(repaired) => {
+            assert!(repaired.unchecked > 0 || repaired.lost_total > 0 || repaired.files > 0);
+        }
+        Err(error) => assert!(
+            matches!(
+                error.code.as_str(),
+                "wrongPassword"
+                    | "passwordRequired"
+                    | "nothingRecovered"
+                    | "damaged"
+                    | "damagedOrWrongPassword"
+                    | "cannotRepair"
+            ),
+            "{error}"
+        ),
+    }
 }

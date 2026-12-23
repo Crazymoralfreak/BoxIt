@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 
 use boxit_codecs::OpenOptions;
@@ -248,7 +249,11 @@ fn a_link_is_converted_without_being_read_as_a_file() {
     let folder = root.path().join("src");
     plant(&folder, &[("note.txt", "a note")]);
     if crate::fsx::symlink("note.txt", &folder.join("link.txt"), false).is_err() {
-        return;
+        let linked = folder.join("linked");
+        fs::create_dir(&linked).unwrap();
+        if !crate::fsx::plant_test_link(&linked, &folder.join("link"), true) {
+            return;
+        }
     }
     let source = root.path().join("notes.tar");
     create(
@@ -284,4 +289,90 @@ fn a_link_is_converted_without_being_read_as_a_file() {
     )
     .unwrap();
     assert!(created.files >= 1);
+}
+
+#[test]
+fn an_empty_archive_and_a_tar_of_links_are_converted() {
+    let root = TempDir::new().unwrap();
+    let zip = root.path().join("empty.zip");
+    // An empty ZIP: the end-of-central-directory record and nothing else.
+    let mut empty = b"PK\x05\x06".to_vec();
+    empty.extend([0; 18]);
+    fs::write(&zip, empty).unwrap();
+    let error = convert(
+        &ConvertRequest {
+            source: zip,
+            destination: root.path().join("empty.7z"),
+            options: CreateOptions::new(ArchiveFormat::SevenZ),
+            overwrite: false,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "nothingToAdd");
+
+    let source = root.path().join("links.tar");
+    let mut packed = Cursor::new(Vec::new());
+    {
+        let options = CreateOptions {
+            level: Level::Store,
+            ..CreateOptions::new(ArchiveFormat::Tar)
+        };
+        let mut writer =
+            boxit_codecs::create(&mut packed, &options, boxit_core::Budget::default()).unwrap();
+        writer
+            .add(
+                &EntryMeta::file("note.txt", 6),
+                &mut &b"a note"[..],
+                &OpContext::silent(),
+            )
+            .unwrap();
+        writer
+            .add(
+                &EntryMeta::symlink("link.txt", "note.txt"),
+                &mut &[][..],
+                &OpContext::silent(),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    fs::write(&source, packed.into_inner()).unwrap();
+    let destination = root.path().join("links.zip");
+    let created = convert(
+        &ConvertRequest {
+            source,
+            destination: destination.clone(),
+            options: CreateOptions {
+                level: Level::Store,
+                ..CreateOptions::new(ArchiveFormat::Zip)
+            },
+            overwrite: false,
+        },
+        OpenOptions::default(),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(created.files >= 1);
+    assert!(listed(&destination)
+        .iter()
+        .any(|entry| entry.meta.path.ends_with("note.txt")));
+}
+
+#[test]
+fn folders_alone_are_not_enough_to_estimate() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("only-folder");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(folder.join("nested")).unwrap();
+    assert_eq!(
+        estimate(
+            &[folder],
+            &CreateOptions::new(ArchiveFormat::Zip),
+            &OpContext::silent(),
+        )
+        .unwrap_err()
+        .code,
+        "nothingToAdd"
+    );
 }

@@ -187,6 +187,13 @@ pub(crate) fn listing(language: &str, listing: &Listing) {
 mod tests {
     use super::*;
 
+    struct Broken;
+    impl Serialize for Broken {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot encode"))
+        }
+    }
+
     #[test]
     fn sizes_are_shown_in_the_unit_that_fits() {
         assert_eq!(size("en", 0), "0 B");
@@ -277,5 +284,6 @@ mod tests {
     fn json_that_cannot_be_encoded_is_reported() {
         print_json(&f64::NAN);
         print_json(&f64::INFINITY);
+        print_json(&Broken);
     }
 }

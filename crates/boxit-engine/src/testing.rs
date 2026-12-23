@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -123,6 +123,36 @@ pub struct MemoryArchive {
     pub has_index: bool,
     /// Trouble on reaching the entry with this index.
     pub trouble: Option<(usize, Trouble)>,
+    /// CRC-32 the list reports, when a test needs a sum that does not match.
+    pub crc32: Option<u32>,
+    /// The first read of every file is interrupted, then goes on.
+    pub interrupt: bool,
+    /// Every read of a file fails.
+    pub break_read: bool,
+    /// The code every extract returns, when a test needs a survey error.
+    pub fail_code: Option<&'static str>,
+    /// The name put on that error, when the survey has to blame an entry.
+    pub fail_name: Option<&'static str>,
+}
+
+struct Once<'a> {
+    data: Cursor<&'a [u8]>,
+    interrupt: bool,
+    break_read: bool,
+    interrupted: bool,
+}
+
+impl Read for Once<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.break_read {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.interrupt && !self.interrupted {
+            self.interrupted = true;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.data.read(buffer)
+    }
 }
 
 impl MemoryArchive {
@@ -161,6 +191,7 @@ impl MemoryArchive {
         Entry {
             index: index as u64,
             meta: self.items[index].0.clone(),
+            crc32: self.crc32,
             ..Entry::default()
         }
     }
@@ -181,11 +212,26 @@ impl MemoryArchive {
                 }
             }
         }
+        if let Some(code) = self.fail_code {
+            let error = match self.fail_name {
+                Some(name) => Error::new(code).with("name", name),
+                None => Error::new(code),
+            };
+            return Err(error);
+        }
         let entry = self.entry_at(index);
         if !pick.contains(&entry) {
             return Ok(());
         }
-        sink.accept(&entry, &mut Cursor::new(&self.items[index].1))
+        sink.accept(
+            &entry,
+            &mut Once {
+                data: Cursor::new(&self.items[index].1),
+                interrupt: self.interrupt,
+                break_read: self.break_read,
+                interrupted: false,
+            },
+        )
     }
 }
 

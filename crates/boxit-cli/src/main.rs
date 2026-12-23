@@ -3,12 +3,12 @@
 
 use std::env;
 use std::io::{self, IsTerminal};
-use std::process;
+use std::process::ExitCode;
 
 use boxit_cli::Host;
 use boxit_engine::{logging, stored_language, Paths};
 
-fn main() {
+fn main() -> ExitCode {
     let paths = Paths::detect();
     let code = {
         // Flushes the log when the command is done, before the process ends.
@@ -19,5 +19,5 @@ fn main() {
         };
         boxit_cli::run(env::args_os(), &host)
     };
-    process::exit(code);
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

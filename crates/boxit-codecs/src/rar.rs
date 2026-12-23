@@ -1369,14 +1369,30 @@ impl ArchiveReader for RarReader {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
-    use boxit_core::{Budget, Control, Password, Timestamp};
+    use boxit_core::{Budget, Control, Interaction, Password, PasswordRequest, Timestamp};
     use proptest::prelude::*;
 
     use super::*;
     use crate::support::{from_local, Civil};
     use crate::tests::{answering, lines, pattern, Collector, Got};
+
+    struct Drain;
+
+    impl EntrySink for Drain {
+        fn accept(&self, _entry: &Entry, data: &mut dyn Read) -> Result<()> {
+            io::copy(data, &mut io::sink())?;
+            Ok(())
+        }
+    }
+
+    struct Fail;
+    impl EntrySink for Fail {
+        fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+            Err(Error::new("io"))
+        }
+    }
 
     const MARK5: [u8; 8] = *b"Rar!\x1A\x07\x01\x00";
     /// The kinds of the blocks of RAR 5.
@@ -2213,6 +2229,23 @@ mod tests {
     /// Cancels the operation at its first entry, and reads on.
     struct Canceller(Control);
 
+    /// Cancels and lets the sink finish, so the library sees the cancel later.
+    struct Quiet(Control);
+
+    impl EntrySink for Quiet {
+        fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+            self.0.cancel();
+            Ok(())
+        }
+    }
+
+    struct Skip;
+    impl EntrySink for Skip {
+        fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+            Ok(())
+        }
+    }
+
     impl EntrySink for Canceller {
         fn accept(&self, _entry: &Entry, data: &mut dyn Read) -> Result<()> {
             self.0.cancel();
@@ -2298,6 +2331,11 @@ mod tests {
             let got = sink.in_order();
             assert_eq!(got.len(), 2, "{label}");
             assert_eq!(got[1].data, b"four", "{label}");
+
+            let mut spoiled = bytes.clone();
+            spoiled[at] ^= 0x55;
+            let mut reader = open(spoiled, None);
+            let _ = reader.extract(&Selection::All, &Skip, &ctx);
 
             // Cut in the middle of the large file.
             let cut = bytes[..bytes.len() - 40_000].to_vec();
@@ -2477,6 +2515,21 @@ mod tests {
         ] {
             assert_eq!(first(name), None, "{name}");
         }
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("alone.part2.rar");
+        fs::write(&path, rar5(false, &[file("a.txt", b"a".to_vec())])).unwrap();
+        let ctx = OpContext::silent();
+        assert_eq!(on_disk(&path).entries(&ctx).unwrap()[0].meta.path, "a.txt");
+
+        let folder = tempfile::tempdir().unwrap();
+        let volumes = volumes5(&[file("a.bin", pattern(2000))], 400);
+        assert!(volumes.len() > 1);
+        let paths = plant_volumes(folder.path(), &volumes);
+        assert_eq!(
+            on_disk(&paths[0]).entries(&ctx).unwrap()[0].meta.path,
+            "a.bin"
+        );
     }
 
     #[test]
@@ -2613,5 +2666,306 @@ mod tests {
         assert_eq!(text(&[b'a' as WCHAR, b'b' as WCHAR, 0]), "ab");
         assert_eq!(State::gone().code, "internal");
         assert!(!Named::new(Path::new("plain.rar"), false).unwrap().alone);
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            let broken = PathBuf::from(OsString::from_wide(&[b'b' as u16, 0, b'x' as u16]));
+            assert_eq!(Named::new(&broken, false).err().unwrap().code, "notFound");
+        }
+        #[cfg(not(windows))]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let broken = Path::new(OsStr::from_bytes(b"bad\0.rar"));
+            assert_eq!(Named::new(broken, false).err().unwrap().code, "notFound");
+        }
+    }
+
+    #[test]
+    fn nothing_selected_is_not_extracted_and_an_empty_pick_is_quiet() {
+        let ctx = OpContext::silent();
+        let mut reader = open(rar5(false, &[file("a.txt", b"a".to_vec())]), None);
+        reader
+            .extract(&Selection::indexes(Vec::new()), &Drain, &ctx)
+            .unwrap();
+        reader
+            .extract(&Selection::paths(["missing"]), &Drain, &ctx)
+            .unwrap();
+    }
+
+    fn blank<'a>(ctx: &'a OpContext, passwords: &'a Passwords) -> State<'a> {
+        State {
+            ctx,
+            passwords,
+            pieces: None,
+            given_up: None,
+            current: None,
+            tried: None,
+            rejected: None,
+            asked: false,
+            stopped: false,
+            failure: None,
+        }
+    }
+
+    #[test]
+    fn the_callback_stops_when_nothing_more_is_wanted() {
+        let ctx = OpContext::silent();
+        let passwords = Passwords::new(String::from("a.rar"), Some(Password::new("sesame")));
+        let mut state = blank(&ctx, &passwords);
+        assert_eq!(state.data(b"abc"), GO);
+
+        state.current = Some(Current {
+            index: 0,
+            name: String::from("a.txt"),
+            wanted: false,
+            last: false,
+            started: false,
+        });
+        assert_eq!(state.data(b"abc"), GO);
+
+        let given = AtomicUsize::new(1);
+        state.given_up = Some(&given);
+        state.current = Some(Current {
+            index: 0,
+            name: String::from("a.txt"),
+            wanted: true,
+            last: true,
+            started: true,
+        });
+        assert_eq!(state.data(b"abc"), STOP);
+        assert!(state.stopped);
+
+        state.stopped = false;
+        state.current.as_mut().unwrap().last = false;
+        assert_eq!(state.data(b"abc"), GO);
+
+        let (sender, receiver) = sync_channel(1);
+        drop(receiver);
+        state.pieces = Some(&sender);
+        state.given_up = None;
+        state.current.as_mut().unwrap().started = false;
+        assert_eq!(state.data(b"abc"), STOP);
+
+        let mut tight = OpContext::silent();
+        tight.budget.memory = 1;
+        let state = blank(&tight, &passwords);
+        assert_eq!(state.dictionary(1), STOP);
+        assert_eq!(state.dictionary(0), GO);
+
+        let stopped = OpContext::silent();
+        stopped.control.cancel();
+        let mut state = blank(&stopped, &passwords);
+        assert_eq!(state.data(b"abc"), STOP);
+        let name: Vec<WCHAR> = "next.rar\0".encode_utf16().collect();
+        assert_eq!(state.volume(&name, true), STOP);
+        assert_eq!(state.volume(&name, false), STOP);
+        assert_eq!(state.failure.as_ref().unwrap().code, "volumeMissing");
+
+        let empty = Passwords::new(String::from("a.rar"), None);
+        let mut state = blank(&ctx, &empty);
+        let mut buffer = [0 as WCHAR; 8];
+        assert_eq!(state.password(&mut buffer), STOP);
+        assert_eq!(state.failure.as_ref().unwrap().code, "passwordRequired");
+
+        let long = Passwords::new(
+            String::from("a.rar"),
+            Some(Password::new("too-long-password")),
+        );
+        let mut state = blank(&ctx, &long);
+        let mut tiny = [0 as WCHAR; 2];
+        assert_eq!(state.password(&mut tiny), STOP);
+
+        let mut state = blank(&ctx, &passwords);
+        let user = ptr::addr_of_mut!(state) as LPARAM;
+        assert_eq!(callback(UCM_PROCESSDATA, user, 0, 0), GO);
+        assert_eq!(callback(UCM_NEEDPASSWORDW, user, 0, 8), STOP);
+        assert_eq!(callback(UCM_CHANGEVOLUMEW, user, 0, 0), STOP);
+        assert_eq!(callback(UCM_LARGEDICT, user, 0, 0), GO);
+        assert_eq!(
+            callback(UCM_CHANGEVOLUME, user, 0, RAR_VOL_NOTIFY as LPARAM),
+            GO
+        );
+        assert_eq!(callback(UCM_NEEDPASSWORD, user, 0, 0), STOP);
+        assert_eq!(callback(UCM_CHANGEVOLUME, user, 0, 0), STOP);
+        assert_eq!(callback(99, user, 0, 0), UNHEARD);
+
+        let mut wide = [0 as WCHAR; 16];
+        let first = wide.as_mut_ptr() as LPARAM;
+        assert_eq!(callback(UCM_NEEDPASSWORDW, user, first, 16), GO);
+        let volume: Vec<WCHAR> = "part2.rar\0".encode_utf16().collect();
+        assert_eq!(
+            callback(
+                UCM_CHANGEVOLUMEW,
+                user,
+                volume.as_ptr() as LPARAM,
+                RAR_VOL_NOTIFY as LPARAM
+            ),
+            GO
+        );
+        let bytes = b"xyz";
+        assert_eq!(
+            callback(
+                UCM_PROCESSDATA,
+                user,
+                bytes.as_ptr() as LPARAM,
+                bytes.len() as LPARAM
+            ),
+            GO
+        );
+    }
+
+    struct Boom;
+    impl Interaction for Boom {
+        fn password(&self, _request: &PasswordRequest) -> Option<Password> {
+            panic!("the question of a password failed");
+        }
+    }
+
+    #[test]
+    fn a_callback_that_panics_stops_the_library_and_a_tailed_archive_is_copied() {
+        let ctx = OpContext {
+            interaction: Arc::new(Boom),
+            ..OpContext::silent()
+        };
+        let passwords = Passwords::new(String::from("a.rar"), None);
+        let mut state = blank(&ctx, &passwords);
+        let user = ptr::addr_of_mut!(state) as LPARAM;
+        let mut wide = [0 as WCHAR; 8];
+        assert_eq!(
+            callback(
+                UCM_NEEDPASSWORDW,
+                user,
+                wide.as_mut_ptr() as LPARAM,
+                wide.len() as LPARAM
+            ),
+            STOP
+        );
+        assert_eq!(state.failure.as_ref().unwrap().code, "internal");
+
+        let bytes = rar5(false, &[file("a.txt", b"hello".to_vec())]);
+        let source = Source::memory("tailed.rar", bytes).with_tail(vec![0]);
+        let mut reader = RarReader::new(source, OpenOptions::default());
+        let silent = OpContext::silent();
+        assert_eq!(reader.entries(&silent).unwrap()[0].meta.path, "a.txt");
+        reader
+            .extract(&Selection::All, &Collector::default(), &silent)
+            .unwrap();
+
+        let mut large = rar4(&[file("huge.bin", b"x".to_vec())]);
+        // The file header of RAR 4 starts after the mark and the main block.
+        let file_at = OLD_MARK.len() + 13;
+        let flags = u16::from_le_bytes([large[file_at + 3], large[file_at + 4]]) | OLD_LARGE;
+        large[file_at + 3..file_at + 5].copy_from_slice(&flags.to_le_bytes());
+        let mut reader = open(large, None);
+        let _ = reader.entries(&silent);
+
+        let secret = include_bytes!("../fixtures/rar5-secret.rar").to_vec();
+        let (ctx, _) = answering(vec!["wrong", "password"]);
+        let mut reader = open(secret.clone(), None);
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 1);
+        let (ctx, _) = answering(vec!["password"]);
+        let mut reader = open(secret, None);
+        reader.entries(&ctx).unwrap();
+        reader
+            .extract(&Selection::All, &Collector::default(), &ctx)
+            .unwrap();
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+
+        let locked = include_bytes!("../fixtures/rar4-locked.rar").to_vec();
+        let (ctx, answers) = answering(vec!["wrong", "unrar"]);
+        let mut reader = open(locked, None);
+        reader.entries(&ctx).unwrap();
+        let _ = reader.extract(&Selection::All, &Collector::default(), &ctx);
+        assert!(answers.asked.load(Ordering::SeqCst) >= 1);
+
+        let secret = include_bytes!("../fixtures/rar5-secret.rar").to_vec();
+        let (ctx, _) = answering(vec!["wrong", "password"]);
+        let mut reader = open(secret, None);
+        reader
+            .extract(&Selection::All, &Collector::default(), &ctx)
+            .unwrap();
+
+        let link = redirect("link", REDIRECT_UNIX_LINK, "target");
+        let mut large = rar4(&[file("a.bin", b"a".to_vec()), link]);
+        let file_at = OLD_MARK.len() + 13;
+        let flags = u16::from_le_bytes([large[file_at + 3], large[file_at + 4]]) | OLD_LARGE;
+        large[file_at + 3..file_at + 5].copy_from_slice(&flags.to_le_bytes());
+        large[file_at + OLD_FIXED..file_at + OLD_FIXED + 4].copy_from_slice(&1u32.to_le_bytes());
+        let _ = old_targets(&Source::memory("large.rar", large.clone()));
+        let mut short = rar4(&[file("a.bin", b"a".to_vec())]);
+        short[file_at + 5] = 10;
+        short[file_at + 6] = 0;
+        let _ = old_targets(&Source::memory("short.rar", short));
+        let mut overflow = rar4(&[file("a.bin", b"a".to_vec())]);
+        overflow[file_at + 3] |= OLD_LONG as u8;
+        overflow[file_at + 7..file_at + 11].copy_from_slice(&u32::MAX.to_le_bytes());
+        let flags = u16::from_le_bytes([overflow[file_at + 3], overflow[file_at + 4]]) | OLD_LARGE;
+        overflow[file_at + 3..file_at + 5].copy_from_slice(&flags.to_le_bytes());
+        overflow[file_at + OLD_FIXED..file_at + OLD_FIXED + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let _ = old_targets(&Source::memory("overflow.rar", overflow));
+
+        let mut reader = open(rar5(false, &[file("a.txt", b"hello".to_vec())]), None);
+        reader.entries(&silent).unwrap();
+        assert!(reader.extract(&Selection::All, &Fail, &silent).is_err());
+
+        let ctx = OpContext::silent();
+        let mut reader = open(
+            rar5(
+                false,
+                &[
+                    file("a.txt", b"hello".to_vec()),
+                    file("b.txt", b"world".to_vec()),
+                ],
+            ),
+            None,
+        );
+        let error = reader
+            .extract(&Selection::All, &Quiet(ctx.control.clone()), &ctx)
+            .unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+    }
+
+    #[test]
+    fn a_rar_rewritten_after_listing_is_archive_changed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("many.rar");
+        fs::write(&path, rar5(false, &numbered())).unwrap();
+        let ctx = OpContext::silent();
+        let mut reader = RarReader::new(
+            Source::open(&path).unwrap().without_mapping(),
+            OpenOptions::default(),
+        );
+        assert!(reader.entries(&ctx).unwrap().len() > 1);
+        fs::write(&path, rar5(false, &[file("other.txt", b"x".to_vec())])).unwrap();
+        let error = reader.extract(&Selection::All, &Drain, &ctx).unwrap_err();
+        assert_eq!(error.code, "archiveChanged", "{error}");
+
+        fs::write(&path, rar5(false, &numbered())).unwrap();
+        let mut reader = RarReader::new(
+            Source::open(&path).unwrap().without_mapping(),
+            OpenOptions::default(),
+        );
+        assert!(reader.entries(&ctx).unwrap().len() > 1);
+        fs::write(&path, rar5(false, &[])).unwrap();
+        let error = reader.extract(&Selection::All, &Drain, &ctx).unwrap_err();
+        assert_eq!(error.code, "archiveChanged", "{error}");
+
+        fs::write(&path, rar5(false, &numbered())).unwrap();
+        let mut reader = RarReader::new(
+            Source::open(&path).unwrap().without_mapping(),
+            OpenOptions::default(),
+        );
+        assert!(reader.entries(&ctx).unwrap().len() > 1);
+        let mut hurt = rar5(false, &numbered());
+        let at = hurt
+            .windows(8)
+            .rposition(|window| window == b"four.txt")
+            .unwrap();
+        hurt[at] ^= 0x55;
+        fs::write(&path, hurt).unwrap();
+        let _ = reader.extract(&Selection::All, &Drain, &ctx);
     }
 }

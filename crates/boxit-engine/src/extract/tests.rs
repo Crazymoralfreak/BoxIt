@@ -1329,9 +1329,17 @@ impl Progress for HoldStaging {
                 }
                 #[cfg(not(windows))]
                 {
-                    let mut permissions = fs::metadata(&path).unwrap().permissions();
-                    permissions.set_readonly(true);
-                    let _ = fs::set_permissions(&path, permissions);
+                    // A read-only nested folder blocks removal later, while
+                    // the staging folder itself stays writable for extraction.
+                    let locked = path.join("locked");
+                    if fs::create_dir(&locked).is_ok() {
+                        let _ = fs::write(locked.join("hold.txt"), b"x");
+                        if let Ok(metadata) = fs::metadata(&locked) {
+                            let mut permissions = metadata.permissions();
+                            permissions.set_readonly(true);
+                            let _ = fs::set_permissions(&locked, permissions);
+                        }
+                    }
                     *held = fs::File::open(&planted).ok();
                 }
                 return;
@@ -1356,6 +1364,28 @@ fn a_staging_folder_that_cannot_be_removed_is_left_behind() {
     };
     extract(&mut archive, &request(&destination), &ctx).unwrap();
     drop(hold);
+    #[cfg(not(windows))]
+    {
+        if let Ok(entries) = fs::read_dir(root.path()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(STAGING_PREFIX)
+                {
+                    let locked = path.join("locked");
+                    if let Ok(metadata) = fs::metadata(&locked) {
+                        let mut permissions = metadata.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        permissions.set_readonly(false);
+                        let _ = fs::set_permissions(&locked, permissions);
+                    }
+                }
+            }
+        }
+    }
     assert_eq!(fs::read(destination.join("note.txt")).unwrap(), b"hello");
 }
 

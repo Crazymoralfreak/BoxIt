@@ -1048,9 +1048,17 @@ impl Progress for HoldPartial {
                 }
                 #[cfg(not(windows))]
                 {
-                    let mut permissions = fs::metadata(&path).unwrap().permissions();
-                    permissions.set_readonly(true);
-                    let _ = fs::set_permissions(&path, permissions);
+                    // A read-only nested folder blocks removal later, while
+                    // the volume folder itself stays writable for packing.
+                    let locked = path.join("locked");
+                    if fs::create_dir(&locked).is_ok() {
+                        let _ = fs::write(locked.join("hold.txt"), b"x");
+                        if let Ok(metadata) = fs::metadata(&locked) {
+                            let mut permissions = metadata.permissions();
+                            permissions.set_readonly(true);
+                            let _ = fs::set_permissions(&locked, permissions);
+                        }
+                    }
                     *held = fs::File::open(&planted).ok();
                 }
                 return;
@@ -1078,4 +1086,16 @@ fn a_volume_folder_that_cannot_be_removed_is_left_behind() {
     };
     create(&request, &ctx).unwrap();
     drop(hold);
+    #[cfg(not(windows))]
+    {
+        for name in leftovers(&folder) {
+            let locked = folder.join(name).join("locked");
+            if let Ok(metadata) = fs::metadata(&locked) {
+                let mut permissions = metadata.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(&locked, permissions);
+            }
+        }
+    }
 }

@@ -345,11 +345,41 @@ pub(crate) fn read_link_target(data: &mut dyn Read) -> io::Result<String> {
 
 /// The number of threads an operation may use, as a pool for `rayon`.
 pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .thread_name(|index| format!("boxit-work-{index}"))
-        .build()
-        .map_err(|error| Error::new("internal").detail(error))
+    let mut threads = threads.max(1);
+    let mut pause = std::time::Duration::from_millis(20);
+    for attempt in 0..6 {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("boxit-work-{index}"))
+            .build()
+        {
+            Ok(pool) => return Ok(pool),
+            Err(error) if attempt < 5 && pool_unavailable(&error) => {
+                std::thread::sleep(pause);
+                pause *= 2;
+                if attempt >= 2 {
+                    threads = (threads / 2).max(1);
+                }
+            }
+            Err(error) => return Err(Error::new("internal").detail(error)),
+        }
+    }
+    unreachable!("the last attempt returns the failure of the pool")
+}
+
+/// Whether the system refused a worker thread for the moment.
+fn pool_unavailable(error: &rayon::ThreadPoolBuildError) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || matches!(io.raw_os_error(), Some(11 | 35));
+        }
+        cause = current.source();
+    }
+    error.to_string().contains("temporarily unavailable")
 }
 
 #[cfg(test)]

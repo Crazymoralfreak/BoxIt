@@ -16,6 +16,8 @@ use std::fs::{self, DirEntry, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use boxit_codecs::volumes;
 use boxit_core::archive::FileProgress;
@@ -391,6 +393,41 @@ pub(crate) struct Gathered {
     bytes_known: bool,
 }
 
+/// A pool for walking the sources. The system may refuse a thread while
+/// many operations start at once; then the walk tries again with fewer.
+fn walk_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    let mut threads = threads.max(1);
+    let mut pause = Duration::from_millis(20);
+    for attempt in 0..6 {
+        match ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => return Ok(pool),
+            Err(error) if attempt < 5 && pool_unavailable(&error) => {
+                thread::sleep(pause);
+                pause *= 2;
+                if attempt >= 2 {
+                    threads = (threads / 2).max(1);
+                }
+            }
+            Err(error) => return Err(Error::new("internal").detail(error)),
+        }
+    }
+    unreachable!("the last attempt returns the failure of the pool")
+}
+
+fn pool_unavailable(error: &rayon::ThreadPoolBuildError) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || matches!(io.raw_os_error(), Some(11 | 35));
+        }
+        cause = current.source();
+    }
+    error.to_string().contains("temporarily unavailable")
+}
+
 /// The sources as entries, skipping the paths in `skip`. An empty result is
 /// not an error: the caller decides whether nothing to add is a failure.
 pub(crate) fn gather(sources: &[PathBuf], skip: &[PathBuf], ctx: &OpContext) -> Result<Gathered> {
@@ -404,11 +441,7 @@ fn gather_with_phases(
     phases: &Phases,
 ) -> Result<Gathered> {
     let walk = Walk { skip, ctx };
-    let found = ThreadPoolBuilder::new()
-        .num_threads(ctx.budget.threads)
-        .build()
-        .map_err(|error| Error::new("internal").detail(error))?
-        .install(|| walk.all(sources))?;
+    let found = walk_pool(ctx.budget.threads)?.install(|| walk.all(sources))?;
     let mut gathered = Gathered {
         items: Vec::with_capacity(found.len()),
         files: 0,

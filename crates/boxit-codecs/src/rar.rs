@@ -1351,7 +1351,10 @@ impl ArchiveReader for RarReader {
             let received = receiver.join().unwrap_or_else(|panic| resume_unwind(panic));
             // When the sink failed, the library was stopped by it and has
             // nothing better to say.
-            received.and(driven)
+            received.and(driven)?;
+            // The last entry can finish after the sink has cancelled, and
+            // the library then has nothing more to say of it.
+            ctx.checkpoint()
         })
     }
 

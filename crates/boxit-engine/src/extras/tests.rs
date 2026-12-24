@@ -3,7 +3,9 @@ use std::io::Cursor;
 use std::path::Path;
 
 use boxit_codecs::OpenOptions;
-use boxit_core::{ArchiveFormat, CreateOptions, Entry, EntryKind, EntryMeta, Level, OpContext};
+use boxit_core::{
+    ArchiveFormat, CreateOptions, Entry, EntryKind, EntryMeta, Level, OpContext, Password,
+};
 use tempfile::TempDir;
 
 use super::{compare, convert, estimate, find, name_matches, ConvertRequest};
@@ -155,6 +157,44 @@ fn convert_refuses_same_path_unwritable_format_and_empty_archives() {
     .unwrap();
     assert_eq!(created.files, 3);
     assert!(fs::metadata(&seven).unwrap().len() > 3);
+}
+
+#[test]
+fn convert_refuses_a_wrong_password() {
+    let root = TempDir::new().unwrap();
+    let folder = root.path().join("secret");
+    plant(&folder, &[("note.txt", "secret text")]);
+    let zip = root.path().join("secret.zip");
+    create(
+        &CreateRequest {
+            sources: vec![folder],
+            destination: zip.clone(),
+            options: CreateOptions {
+                password: Some(Password::from("secret")),
+                level: Level::Store,
+                ..CreateOptions::new(ArchiveFormat::Zip)
+            },
+            overwrite: false,
+            layout: Layout::Whole,
+        },
+        &OpContext::silent(),
+    )
+    .unwrap();
+    let error = convert(
+        &ConvertRequest {
+            source: zip,
+            destination: root.path().join("secret.7z"),
+            options: CreateOptions::new(ArchiveFormat::SevenZ),
+            overwrite: false,
+        },
+        OpenOptions {
+            password: Some(Password::from("wrong")),
+            ..OpenOptions::default()
+        },
+        &OpContext::silent(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "wrongPassword");
 }
 
 #[test]

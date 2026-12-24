@@ -1099,3 +1099,74 @@ fn a_volume_folder_that_cannot_be_removed_is_left_behind() {
         }
     }
 }
+
+fn refused_walk(kind: io::ErrorKind, detail: &'static str) -> rayon::ThreadPoolBuildError {
+    rayon::ThreadPoolBuilder::new()
+        .spawn_handler(move |_| Err(io::Error::new(kind, detail)))
+        .build()
+        .unwrap_err()
+}
+
+#[test]
+fn a_walk_retries_when_threads_are_briefly_unavailable() {
+    let busy = refused_walk(io::ErrorKind::WouldBlock, "temporarily unavailable");
+    assert!(pool_unavailable(&busy));
+    assert!(pool_unavailable(&refused_walk(
+        io::ErrorKind::Interrupted,
+        "interrupted"
+    )));
+    let raw = rayon::ThreadPoolBuilder::new()
+        .spawn_handler(|_| Err(io::Error::from_raw_os_error(35)))
+        .build()
+        .unwrap_err();
+    assert!(pool_unavailable(&raw));
+    assert!(pool_unavailable(
+        &rayon::ThreadPoolBuilder::new()
+            .spawn_handler(|_| Err(io::Error::from_raw_os_error(11)))
+            .build()
+            .unwrap_err()
+    ));
+
+    let mut fails = 0usize;
+    let pool = retry_walk_pool(4, |threads| {
+        if fails < 3 {
+            fails += 1;
+            Err(refused_walk(
+                io::ErrorKind::WouldBlock,
+                "temporarily unavailable",
+            ))
+        } else {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+        }
+    })
+    .unwrap();
+    assert!(pool.current_num_threads() >= 1);
+
+    let error = retry_walk_pool(2, |_| {
+        Err(refused_walk(
+            io::ErrorKind::WouldBlock,
+            "temporarily unavailable",
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "internal");
+}
+
+#[test]
+fn a_walk_gives_up_when_the_refusal_is_not_temporary() {
+    let refused = refused_walk(io::ErrorKind::Other, "no workers");
+    assert!(!pool_unavailable(&refused));
+    let error =
+        retry_walk_pool(1, |_| Err(refused_walk(io::ErrorKind::Other, "no workers"))).unwrap_err();
+    assert_eq!(error.code, "internal");
+    assert!(walk_pool(1).is_ok());
+}
+
+#[test]
+fn a_global_pool_that_is_already_there_is_not_a_temporary_refusal() {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build_global();
+    let error = rayon::ThreadPoolBuilder::new().build_global().unwrap_err();
+    assert!(!pool_unavailable(&error));
+}

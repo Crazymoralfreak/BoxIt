@@ -396,10 +396,19 @@ pub(crate) struct Gathered {
 /// A pool for walking the sources. The system may refuse a thread while
 /// many operations start at once; then the walk tries again with fewer.
 fn walk_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    retry_walk_pool(threads, |threads| {
+        ThreadPoolBuilder::new().num_threads(threads).build()
+    })
+}
+
+fn retry_walk_pool(
+    threads: usize,
+    mut build: impl FnMut(usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+) -> Result<rayon::ThreadPool> {
     let mut threads = threads.max(1);
     let mut pause = Duration::from_millis(20);
     for attempt in 0..6 {
-        match ThreadPoolBuilder::new().num_threads(threads).build() {
+        match build(threads) {
             Ok(pool) => return Ok(pool),
             Err(error) if attempt < 5 && pool_unavailable(&error) => {
                 thread::sleep(pause);

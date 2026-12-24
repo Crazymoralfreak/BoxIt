@@ -1270,9 +1270,14 @@ pub(crate) mod tests {
         assert_eq!(moment((2020, 13, 1), (0, 0, 0), 0), None);
 
         let mut ridge = Ridge::default();
+        ridge.name(&[]);
         ridge.name(&[0x06, b'x']); // folder/parent flags: ignored
         ridge.name(&[0, b'a', b'b']);
         assert_eq!(ridge.name, b"ab");
+        let mut full = Ridge::default();
+        full.name.extend(std::iter::repeat_n(b'a', MAX_NAME));
+        full.name(&[0, b'z']);
+        assert_eq!(full.name.len(), MAX_NAME);
         ridge.link(&[0, 0x02, 1, b'x']); // relative "."
         ridge.link(&[0, 0x04, 2, b'.', b'.']);
         ridge.link(&[0, 0x08, 0]);

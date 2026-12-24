@@ -782,8 +782,9 @@ fn a_destination_without_a_name_and_a_file_read_as_a_folder_fail() {
 
     let mut ctx = OpContext::silent();
     ctx.budget.threads = 100_000;
-    let gathered = gather(std::slice::from_ref(&file), &[], &ctx);
-    assert!(gathered.is_err() || gathered.unwrap().files == 1);
+    let gathered = gather(std::slice::from_ref(&file), &[], &ctx).unwrap();
+    assert_eq!(gathered.files, 1);
+    assert!(walk_pool(100_000).unwrap().current_num_threads() <= MOST_WALK_THREADS);
 }
 
 #[test]

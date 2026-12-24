@@ -343,6 +343,9 @@ pub(crate) fn read_link_target(data: &mut dyn Read) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&target).into_owned())
 }
 
+/// More workers than this do not help a format and can exhaust the machine.
+const MOST_POOL_THREADS: usize = 256;
+
 /// The number of threads an operation may use, as a pool for `rayon`.
 pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
     retry_pool(threads, |threads| {
@@ -357,7 +360,7 @@ fn retry_pool(
     threads: usize,
     mut build: impl FnMut(usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
 ) -> Result<rayon::ThreadPool> {
-    let mut threads = threads.max(1);
+    let mut threads = threads.clamp(1, MOST_POOL_THREADS);
     let mut pause = std::time::Duration::from_millis(20);
     for attempt in 0..6 {
         match build(threads) {
@@ -767,5 +770,12 @@ mod tests {
             .build_global();
         let error = rayon::ThreadPoolBuilder::new().build_global().unwrap_err();
         assert!(!pool_unavailable(&error));
+    }
+
+    #[test]
+    fn a_pool_does_not_ask_for_more_workers_than_the_machine_can_hold() {
+        let pool = pool(100_000).unwrap();
+        assert!(pool.current_num_threads() <= MOST_POOL_THREADS);
+        assert!(pool.current_num_threads() >= 1);
     }
 }

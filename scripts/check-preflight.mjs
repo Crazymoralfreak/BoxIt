@@ -1,5 +1,6 @@
 // Gate for the v* release tag. Invalid or incomplete evidence always throws.
 // A complete report that misses 10× or 110% exits 2: stop for a human decision.
+// --accept-decision records that choice and still requires every correctness gate.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -78,7 +79,7 @@ function isReleaseBench(run) {
     && (run.event === "workflow_dispatch" || /release/i.test(run.displayTitle ?? ""));
 }
 
-export function checkPreflight(sha, tag, { gh = defaultGh } = {}) {
+export function checkPreflight(sha, tag, { gh = defaultGh, acceptDecision = false } = {}) {
   if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) {
     throw new Error(`Invalid commit SHA: ${sha}`);
   }
@@ -131,17 +132,22 @@ export function checkPreflight(sha, tag, { gh = defaultGh } = {}) {
       if (!set.size.passed) parts.push(`size ${set.size.vsZip.toFixed(3)}× ZIP`);
       return `${set.name}: ${parts.join(", ")}`;
     });
-    const error = new Error(`Release paused for a decision:\n${misses.join("\n")}`);
-    error.code = "DECISION_REQUIRED";
-    throw error;
+    if (!acceptDecision) {
+      const error = new Error(`Release paused for a decision:\n${misses.join("\n")}`);
+      error.code = "DECISION_REQUIRED";
+      throw error;
+    }
   }
-  return { sha, tag, version, comparison: summary };
+  return { sha, tag, version, comparison: summary, decisionAccepted: !summary.passed };
 }
 
 if (import.meta.main) {
   try {
-    const result = checkPreflight(process.argv[2], process.argv[3]);
-    console.log(`Preflight passed for ${result.tag} at ${result.sha}`);
+    const acceptDecision = process.argv.includes("--accept-decision");
+    const [sha, tag] = process.argv.slice(2).filter((arg) => arg !== "--accept-decision");
+    const result = checkPreflight(sha, tag, { acceptDecision });
+    const note = result.decisionAccepted ? " after an explicit decision" : "";
+    console.log(`Preflight passed for ${result.tag} at ${result.sha}${note}`);
   } catch (error) {
     console.error(error.message);
     process.exit(error.code === "DECISION_REQUIRED" ? 2 : 1);

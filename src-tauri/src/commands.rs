@@ -331,6 +331,10 @@ pub fn repair_start(
     overwrite: bool,
 ) -> Result<u64> {
     let session = core.engine.sessions.get(id)?;
+    let format = session.index.info().format;
+    if !boxit_codecs::can_repair(format) {
+        return Err(Error::new("cannotRepair").with("format", format.id()));
+    }
     let destination = destination.trim();
     if destination.is_empty() {
         return Err(Error::new("badOutput").with("path", destination));
@@ -359,6 +363,10 @@ pub fn update_start(
     replace_with: Option<String>,
 ) -> Result<u64> {
     let session = core.engine.sessions.get(id)?;
+    let format = session.index.info().format;
+    if !formats::can_update(format) {
+        return Err(Error::new("cannotModify").with("format", format.id()));
+    }
     let mut removed = std::collections::BTreeSet::new();
     for row in &remove {
         if let Some(entry) = session.index.entry(*row) {
@@ -528,8 +536,10 @@ pub fn create_start(
         return Err(Error::new("badOutput").with("path", &form.destination));
     }
     form.threads = form.threads.min(budget::available_threads());
+    let request = form.request();
+    formats::validate_creation(&request.options)?;
     let owner = (window.label() != MAIN_WINDOW).then(|| window.label().to_owned());
-    let id = core.admit(|| tasks::create_for(&core.engine.jobs, form.request(), owner))?;
+    let id = core.admit(|| tasks::create_for(&core.engine.jobs, request, owner))?;
     if window.label() != MAIN_WINDOW {
         let _ = window.set_size(LogicalSize::new(COMPACT_SIZE.0, COMPACT_SIZE.1));
     }

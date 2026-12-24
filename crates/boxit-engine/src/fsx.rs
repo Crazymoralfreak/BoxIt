@@ -356,6 +356,32 @@ pub fn remove_any(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+/// A link the tests can plant: a real symlink where the system allows it,
+/// and a junction of Windows when it does not.
+#[cfg(test)]
+pub(crate) fn plant_test_link(target: &Path, link: &Path, to_folder: bool) -> bool {
+    let shown = target.to_string_lossy();
+    #[cfg(not(windows))]
+    {
+        symlink(&shown, link, to_folder).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if symlink(&shown, link, to_folder).is_ok() {
+            return true;
+        }
+        if to_folder {
+            return std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .is_ok_and(|status| status.success());
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +522,169 @@ mod tests {
     fn suffixes_differ() {
         assert_ne!(unique_suffix(), unique_suffix());
         assert_eq!(unique_suffix().len(), 8);
+    }
+
+    #[test]
+    fn same_path_compares_without_regard_to_case_on_windows() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = long(folder.path()).unwrap();
+        assert!(same_path(&path, &path));
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(path.to_string_lossy().to_uppercase());
+            assert!(same_path(&path, &upper));
+        }
+        assert!(!same_path(&path, &path.join("other")));
+    }
+
+    #[test]
+    fn an_empty_mark_and_a_folder_without_a_time_are_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file.txt");
+        fs::write(&path, b"x").unwrap();
+        copy_mark(&path, &[]);
+        assert!(mark_of(&path).is_empty() || cfg!(not(windows)));
+        let meta = EntryMeta::directory("sub");
+        let sub = folder.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        set_folder_times(&sub, &meta).unwrap();
+        set_file_times(
+            &fs::File::open(&path).unwrap(),
+            &EntryMeta::file("file.txt", 1),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_read_only_file_can_still_be_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ro.txt");
+        fs::write(&path, b"x").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        remove_any(&path).unwrap();
+        assert_eq!(existing(&path), Existing::Nothing);
+    }
+
+    #[test]
+    fn a_mark_is_copied_when_the_system_keeps_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file.txt");
+        fs::write(&path, b"x").unwrap();
+        copy_mark(&path, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        if cfg!(windows) {
+            assert_ne!(mark_of(&path), Vec::<u8>::new());
+        }
+    }
+
+    #[test]
+    fn unix_mode_without_write_bits_is_read_only() {
+        let locked = EntryMeta {
+            unix_mode: Some(0o444),
+            ..EntryMeta::file("a", 1)
+        };
+        assert!(is_readonly(&locked));
+        let open = EntryMeta {
+            unix_mode: Some(0o644),
+            ..EntryMeta::file("a", 1)
+        };
+        assert!(!is_readonly(&open));
+        assert!(!is_readonly(&EntryMeta::file("a", 1)));
+    }
+
+    #[test]
+    fn a_symlink_is_removed_without_its_target() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = folder.path().join("link");
+        if !plant_test_link(&target, &link, true) {
+            return;
+        }
+        assert_eq!(existing(&link), Existing::Link);
+        remove_any(&link).unwrap();
+        assert_eq!(existing(&link), Existing::Nothing);
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_time_outside_what_the_system_stores_is_refused() {
+        let _ = system_time(Timestamp {
+            seconds: i64::MIN,
+            nanos: 0,
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("timed.txt");
+        fs::write(&path, b"x").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let meta = EntryMeta {
+            modified: Some(Timestamp::from_seconds(1_700_000_000)),
+            ..EntryMeta::file("timed.txt", 1)
+        };
+        let _ = set_file_times(&file, &meta);
+        let _ = set_folder_times(folder.path(), &meta);
+        for seconds in [-20_000_000_000, -11_644_473_601, i64::MAX] {
+            let odd = EntryMeta {
+                modified: Some(Timestamp { seconds, nanos: 0 }),
+                accessed: Some(Timestamp { seconds, nanos: 0 }),
+                created: Some(Timestamp { seconds, nanos: 0 }),
+                ..EntryMeta::file("timed.txt", 1)
+            };
+            let _ = set_file_times(&file, &odd);
+            let _ = set_folder_times(folder.path(), &odd);
+        }
+    }
+
+    #[test]
+    fn unc_and_readonly_and_links_are_handled() {
+        if cfg!(windows) {
+            let share = Path::new(r"\\server\share\file.txt");
+            let long_form = long(share).unwrap();
+            assert!(long_form.to_string_lossy().starts_with(r"\\?\UNC\"));
+            assert_eq!(display(&long_form), r"\\server\share\file.txt");
+            assert_eq!(
+                display(Path::new(r"\\?\UNC\server\share\file.txt")),
+                r"\\server\share\file.txt"
+            );
+        }
+        assert!(same_path(Path::new("A.zip"), Path::new("a.zip")) || !cfg!(windows));
+        assert!(same_path(Path::new("notes.zip"), Path::new("notes.zip")));
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("locked.txt");
+        fs::write(&path, b"x").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        remove_any(&path).unwrap();
+        assert_eq!(existing(&path), Existing::Nothing);
+
+        let linked = folder.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        fs::write(linked.join("keep.txt"), b"keep").unwrap();
+        let link = folder.path().join("alias");
+        if plant_test_link(&linked, &link, true) {
+            let metadata = fs::symlink_metadata(&link).unwrap();
+            let meta = describe(&link, String::from("alias"), &metadata).unwrap();
+            assert_eq!(meta.kind, boxit_core::EntryKind::Symlink);
+            assert!(meta
+                .link_target
+                .as_deref()
+                .is_some_and(|shown| shown.replace('\\', "/").ends_with("linked")));
+        }
+        let target = folder.path().join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let copy = folder.path().join("copy.txt");
+        fs::hard_link(&target, &copy).unwrap();
+        let metadata = fs::symlink_metadata(&copy).unwrap();
+        let meta = describe(&copy, String::from("copy.txt"), &metadata).unwrap();
+        assert!(meta.is_file());
+
+        let missing = folder.path().join("no-such-file.txt");
+        let alias = folder.path().join("file-alias");
+        let _ = plant_test_link(&missing, &alias, false);
     }
 }

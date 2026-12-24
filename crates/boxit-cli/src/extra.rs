@@ -8,7 +8,7 @@ use boxit_engine::archive::Archive;
 use boxit_engine::extras::{self, ConvertRequest};
 use boxit_engine::text::text;
 
-use crate::args::{BatchArgs, ConvertArgs, DiffArgs, EstimateArgs, FindArgs};
+use crate::args::{BatchArgs, ConvertArgs, DiffArgs, EstimateArgs, FindArgs, LevelArg};
 use crate::commands::{absolute, context, screen};
 use crate::{show, Host, EXIT_OK};
 
@@ -40,7 +40,7 @@ pub(crate) fn convert(arguments: &ConvertArgs, host: &Host) -> Result<i32> {
                 source: absolute(&arguments.source)?,
                 destination,
                 options: CreateOptions {
-                    level: arguments.level.level(),
+                    level: LevelArg::for_format(arguments.level, format)?,
                     ..CreateOptions::new(format)
                 },
                 overwrite: arguments.overwrite,
@@ -128,7 +128,7 @@ pub(crate) fn estimate(arguments: &EstimateArgs, host: &Host) -> Result<i32> {
         .map(|path| absolute(path))
         .collect::<Result<Vec<_>>>()?;
     let options = CreateOptions {
-        level: arguments.level.level(),
+        level: LevelArg::for_format(arguments.level, arguments.format)?,
         ..CreateOptions::new(arguments.format)
     };
     let estimate = extras::estimate(&sources, &options, &ctx)?;

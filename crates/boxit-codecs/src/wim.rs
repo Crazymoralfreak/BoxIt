@@ -1371,7 +1371,7 @@ pub(crate) mod tests {
     fn by_path<'g>(got: &'g [Got], path: &str) -> &'g Got {
         got.iter()
             .find(|got| got.entry.meta.path == path)
-            .unwrap_or_else(|| panic!("no {path}"))
+            .unwrap_or_else(|| unreachable!("no {path}"))
     }
 
     #[test]
@@ -1451,6 +1451,9 @@ pub(crate) mod tests {
         assert_eq!(paths(&got), ["copy.txt", "docs/привет мир.txt"]);
         assert_eq!(got[0].data, b"read me\n");
         assert!(!reader.capabilities().solid);
+        reader
+            .extract(&Selection::indexes(Vec::new()), &Collector::default(), &ctx)
+            .unwrap();
     }
 
     #[test]
@@ -2015,6 +2018,9 @@ pub(crate) mod tests {
         let hash = builder.packed(&text, &lzx_chunks(&text, 32768));
         builder.image(&folder("", vec![file("text.txt", hash)]));
         assert_eq!(read(builder.finish()).unwrap_err().code, "damagedEntry");
+
+        let noise: Vec<u8> = (0..4096).map(|index| (index * 37 + 11) as u8).collect();
+        let _ = lzx_chunks(&noise, 32768);
     }
 
     #[test]
@@ -2089,5 +2095,158 @@ pub(crate) mod tests {
             }
             let _ = read(bytes);
         }
+    }
+
+    #[test]
+    fn stored_pieces_empty_files_and_nameless_entries_are_told() {
+        let mut builder = Builder::new(0, 0);
+        let empty = builder.plain(b"");
+        let body = builder.plain(b"abcd");
+        builder.image(&folder(
+            "",
+            vec![
+                file("empty.bin", empty),
+                file("body.bin", body),
+                file("", body),
+            ],
+        ));
+        let mut bytes = builder.finish();
+        let got = read(bytes.clone()).unwrap();
+        assert!(got.iter().any(|got| got.entry.meta.path == "empty.bin"));
+        assert!(got.iter().all(|got| !got.entry.meta.path.is_empty()));
+
+        let table = le64(&bytes, AT_TABLE + 8).unwrap() as usize;
+        bytes[table + RECORD..table + RECORD + 8].copy_from_slice(&3u64.to_le_bytes());
+        assert_eq!(read(bytes).unwrap_err().code, "damagedEntry");
+
+        let mut packed = Builder::new(0, 0);
+        let hash = packed.packed(b"abcd", &[b"abcd".to_vec()]);
+        packed.image(&folder("", vec![file("a.bin", hash)]));
+        assert_eq!(read(packed.finish()).unwrap_err().code, "damaged");
+
+        let mut empty = Builder::new(FLAG_COMPRESSED | FLAG_XPRESS, 32768);
+        let hash = empty.packed(b"abcd", &[Vec::new()]);
+        empty.image(&folder("", vec![file("a.bin", hash)]));
+        assert_eq!(read(empty.finish()).unwrap_err().code, "damagedEntry");
+
+        let mut wide = Builder::new(FLAG_COMPRESSED | FLAG_XPRESS, 32768);
+        let data = pattern(40_000);
+        let hash = wide.packed(&data, &[vec![1, 2, 3, 4]]);
+        wide.image(&folder("", vec![file("wide.bin", hash)]));
+        let mut bytes = wide.finish();
+        let table = le64(&bytes, AT_TABLE + 8).unwrap() as usize;
+        bytes[table + 16..table + 24].copy_from_slice(&(u64::from(u32::MAX) + 4096).to_le_bytes());
+        assert!(read(bytes.clone()).is_err());
+        bytes[table..table + 8].copy_from_slice(&1u64.to_le_bytes());
+        assert!(read(bytes).is_err());
+
+        let target = reparse(TAG_SYMLINK, "a.txt", "a.txt");
+        let (small, packed_chunk) = squeezed(&target, 40_000);
+        let mut solid = Builder::new(FLAG_COMPRESSED | FLAG_LZX, 1 << 16);
+        solid.version = VERSION_SOLID;
+        let hashes = solid.together(&[(2, 1 << 16, &small, vec![packed_chunk])], &[target.len()]);
+        solid.image(&folder(
+            "",
+            vec![
+                link("link", TAG_SYMLINK, hashes[0]),
+                file("zeros.bin", hashes[1]),
+            ],
+        ));
+        let _ = read(solid.finish());
+
+        let ctx = OpContext::silent();
+        let source = Source::memory("x.wim", b"abcd".to_vec());
+        let mut unpacker = Unpacker::new(&source, &ctx).unwrap();
+        unpacker.resource.packing = Packing::Stored;
+        unpacker.resource.size = 4;
+        unpacker.resource.chunk = 4;
+        unpacker.unpack(&[], &mut [0u8; 4]).unwrap();
+        assert_eq!(unpacker.read(4, &mut [0u8; 1]).unwrap(), 0);
+        assert_eq!(unpacker.read(0, &mut []).unwrap(), 0);
+        unpacker.starts = vec![0, 4];
+        unpacker.resource.packing = Packing::Xpress;
+        unpacker.resource.size = 8;
+        unpacker.resource.chunk = 4;
+        assert_eq!(unpacker.fetch(2).unwrap_err().code, "damaged");
+        unpacker.resource.packing = Packing::Lzx;
+        unpacker.lzx = None;
+        let _ = unpacker.unpack(&[1, 2, 3], &mut [0u8; 4]);
+
+        let mut tight = OpContext::silent();
+        tight.budget.memory = 40;
+        let table = vec![0u8; 32];
+        let source = Source::memory("table.wim", table);
+        let mut unpacker = Unpacker::new(&source, &tight).unwrap();
+        let resource = super::Resource {
+            offset: 0,
+            stored: 32,
+            size: 64,
+            packing: Packing::Xpress,
+            chunk: 8,
+            solid: false,
+        };
+        assert_eq!(
+            unpacker.aim(1, resource).unwrap_err().code,
+            "notEnoughMemory"
+        );
+
+        let wide = vec![0u8; 16];
+        let source = Source::memory("wide.wim", wide);
+        let mut ctx = OpContext::silent();
+        ctx.budget.memory = 10_000_000_000;
+        let mut unpacker = Unpacker::new(&source, &ctx).unwrap();
+        let resource = super::Resource {
+            offset: 0,
+            stored: 16,
+            size: u64::from(u32::MAX) + 1,
+            packing: Packing::Xpress,
+            chunk: u32::MAX,
+            solid: false,
+        };
+        let _ = unpacker.aim(2, resource);
+
+        let blob = Blob {
+            resource: 0,
+            offset: 0,
+            size: 10,
+            hash: NO_HASH,
+        };
+        assert_eq!(
+            unpacker.whole(&[], blob, 4).unwrap_err().code,
+            "notEnoughMemory"
+        );
+        let blob = Blob {
+            resource: 3,
+            offset: 0,
+            size: 1,
+            hash: NO_HASH,
+        };
+        assert_eq!(unpacker.whole(&[], blob, 100).unwrap_err().code, "damaged");
+
+        unpacker.resource.packing = Packing::Stored;
+        unpacker.resource.size = 4;
+        unpacker.resource.offset = 0;
+        let blob = Blob {
+            resource: 0,
+            offset: 10,
+            size: 4,
+            hash: NO_HASH,
+        };
+        let mut data = BlobData::new(&mut unpacker, blob);
+        assert!(data.read(&mut [0u8; 4]).is_err());
+        let _ = lzx_chunks(&[1, 2, 3, 4], 1);
+
+        let bytes = with_list(&list(&folder("", vec![])));
+        let mut tight = OpContext::silent();
+        tight.budget.memory = 1;
+        let mut reader = open(bytes);
+        assert_eq!(reader.entries(&tight).unwrap_err().code, "notEnoughMemory");
+
+        let mut cut = with_list(&list(&folder("", vec![])));
+        let huge = cut.len() as u64 + 100;
+        let flags = u64::from(cut[AT_TABLE + 7]);
+        cut[AT_TABLE..AT_TABLE + 8].copy_from_slice(&(huge | flags << 56).to_le_bytes());
+        cut[AT_TABLE + 16..AT_TABLE + 24].copy_from_slice(&huge.to_le_bytes());
+        assert!(open(cut).entries(&OpContext::silent()).is_err());
     }
 }

@@ -9,6 +9,9 @@
 //! The corpus is generated, the same bytes on every machine, so numbers of
 //! two machines, or of BoxIt and another archiver given the same files
 //! (`--corpus` writes them out), can be set side by side.
+//! `BOXIT_BENCH_PROFILE=release` selects warm-up and median for local runs.
+//! The release gate uses `--corpus` and times individual `create`/`extract`
+//! processes externally, to include startup and compare with other tools.
 
 use std::env;
 use std::fs;
@@ -42,9 +45,9 @@ struct Row {
     bytes: u64,
     /// Size of the archive.
     packed: u64,
-    /// The best time of creating the archive.
+    /// Best time historically, median in the release profile.
     create_seconds: f64,
-    /// The best time of extracting it.
+    /// Best time historically, median in the release profile.
     extract_seconds: f64,
 }
 
@@ -77,13 +80,13 @@ fn write_corpus(arguments: &BenchArgs, folder: &Path, scale: Scale, host: &Host)
     let folder = absolute(folder)?;
     let mut written = Vec::new();
     for set in sets(arguments) {
-        let bytes = set
-            .write_tree(scale, &folder)
+        let (files, bytes) = set
+            .write_counted(scale, &folder)
             .map_err(|error| at(error, &folder))?;
         written.push(Written {
             set: set.name(),
             path: folder.join(set.name()).display().to_string(),
-            files: set.files(scale).len() as u64,
+            files,
             bytes,
         });
     }
@@ -105,9 +108,31 @@ fn write_corpus(arguments: &BenchArgs, folder: &Path, scale: Scale, host: &Host)
     Ok(EXIT_OK)
 }
 
-/// Creates an archive of `sources` and extracts it, `runs` times each, and
-/// keeps the best times: the other runs were slowed down by something else
-/// the machine was doing.
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_unstable_by(f64::total_cmp);
+    let middle = samples.len() / 2;
+    f64::midpoint(samples[(samples.len() - 1) / 2], samples[middle])
+}
+
+/// Warm up once and time each pair on its own freshly created archive.
+fn compare(
+    runs: u32,
+    mut round_trip: impl FnMut() -> Result<(u64, f64, f64)>,
+) -> Result<(u64, f64, f64)> {
+    round_trip()?;
+    let mut pack = Vec::new();
+    let mut unpack = Vec::new();
+    let mut size = 0;
+    for _ in 0..runs.max(5) {
+        let (packed, create, extract) = round_trip()?;
+        size = size.max(packed);
+        pack.push(create);
+        unpack.push(extract);
+    }
+    Ok((size, median(&mut pack), median(&mut unpack)))
+}
+
+/// Historical best-of-N measurement.
 fn measure(
     format: ArchiveFormat,
     level: Level,
@@ -201,6 +226,7 @@ pub(crate) fn run(arguments: &BenchArgs, host: &Host) -> Result<i32> {
         .map_err(|error| at(error, &base))?;
     let screen = Screen::new(host, false);
     let ctx = context(&screen, arguments.threads);
+    let comparison = env::var("BOXIT_BENCH_PROFILE").as_deref() == Ok("release");
 
     let mut rows = Vec::new();
     for set in sets(arguments) {
@@ -232,14 +258,14 @@ pub(crate) fn run(arguments: &BenchArgs, host: &Host) -> Result<i32> {
                 _ if format.is_single_file() => continue,
                 _ => vec![data.join(set.name())],
             };
-            let (packed, create_seconds, extract_seconds) = measure(
-                *format,
-                arguments.level.level(),
-                sources,
-                work.path(),
-                arguments.runs,
-                &ctx,
-            )?;
+            let level = arguments.level.level();
+            let (packed, create_seconds, extract_seconds) = if comparison {
+                compare(arguments.runs, || {
+                    measure(*format, level, sources.clone(), work.path(), 1, &ctx)
+                })?
+            } else {
+                measure(*format, level, sources, work.path(), arguments.runs, &ctx)?
+            };
             let row = Row {
                 set: set.name(),
                 format: *format,
@@ -260,4 +286,21 @@ pub(crate) fn run(arguments: &BenchArgs, host: &Host) -> Result<i32> {
         show::print_json(&rows);
     }
     Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compare, median};
+
+    #[test]
+    fn median_is_not_the_best_run() {
+        let mut times = [999.0, 1.0, 2.0, 9.0, 4.0, 3.0].into_iter();
+        let result = compare(1, || {
+            let time = times.next().unwrap();
+            Ok((10, time, time * 2.0))
+        });
+        assert_eq!(result.unwrap(), (10, 3.0, 6.0));
+        let even = median(&mut [4.0, 1.0, 2.0, 3.0]);
+        assert_eq!(even.to_bits(), 2.5_f64.to_bits());
+    }
 }

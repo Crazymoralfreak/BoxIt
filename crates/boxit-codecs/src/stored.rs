@@ -311,4 +311,57 @@ mod tests {
             "truncated"
         );
     }
+
+    // StoredReader takes a Lister, which returns Result.
+    #[allow(clippy::unnecessary_wraps)]
+    fn listing(_source: &Source, _options: &OpenOptions, _ctx: &OpContext) -> Result<Vec<Located>> {
+        Ok(vec![
+            Located {
+                entry: Entry {
+                    index: 0,
+                    meta: EntryMeta::directory("dir"),
+                    ..Entry::default()
+                },
+                extents: Vec::new(),
+            },
+            Located {
+                entry: Entry {
+                    index: 1,
+                    meta: EntryMeta::file("a", 4),
+                    ..Entry::default()
+                },
+                extents: vec![Extent {
+                    offset: 0,
+                    length: 4,
+                }],
+            },
+        ])
+    }
+
+    #[test]
+    fn a_stored_archive_hands_over_files_and_skips_the_rest() {
+        let source = Source::memory("x", b"abcd".to_vec());
+        let mut reader = source.reader().unwrap();
+        let extents = [Extent {
+            offset: 0,
+            length: 1,
+        }];
+        let mut pieces = Pieces::new(&mut reader, &extents);
+        assert_eq!(pieces.read(&mut []).unwrap(), 0);
+
+        let mut stored = StoredReader::new(source, OpenOptions::default(), listing);
+        let ctx = OpContext::silent();
+        assert!(stored.capabilities().random_access);
+        assert_eq!(stored.entries(&ctx).unwrap().len(), 2);
+        assert_eq!(stored.entries(&ctx).unwrap()[1].meta.path, "a");
+        stored
+            .extract(&Selection::indexes(vec![]), &Reads, &ctx)
+            .unwrap();
+        stored
+            .extract(&Selection::indexes(vec![0]), &Reads, &ctx)
+            .unwrap();
+        stored
+            .extract(&Selection::indexes(vec![1]), &Reads, &ctx)
+            .unwrap();
+    }
 }

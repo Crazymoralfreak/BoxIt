@@ -3,7 +3,8 @@
     "ok": "确定",
     "cancel": "取消",
     "close": "关闭",
-    "browse": "浏览…"
+    "browse": "浏览…",
+    "boxitExperimental": ".boxit 是一种实验性格式，会自动选择压缩方法。只有支持此格式的 BoxIt 版本才能打开该压缩包。线程数上限：{count}。"
   },
   "toolbar": {
     "open": "打开",
@@ -378,6 +379,7 @@
     "unsupportedFormat": "此版本的 BoxIt 不能读取 {format} 格式",
     "unsupportedArchive": "这个压缩包的做法是 BoxIt 无法读取的",
     "unsupportedMethod": "不支持这种压缩方法：{method}",
+    "unsupportedOption": "{format} 格式不支持 {option} 选项",
     "notEnoughMemory": "内存不足，无法解压此压缩包",
     "cannotCreate": "{format} 格式的压缩包只能读取",
     "cannotModify": "不能更改 {format} 格式的压缩包",

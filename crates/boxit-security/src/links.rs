@@ -194,6 +194,14 @@ mod tests {
         false
     }
 
+    #[test]
+    fn leaves_root_detects_a_climb_above_the_root() {
+        assert!(leaves_root(0, ".."));
+        assert!(leaves_root(1, "../.."));
+        assert!(!leaves_root(1, ".."));
+        assert!(!leaves_root(0, "a/b"));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
 

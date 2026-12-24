@@ -7,7 +7,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::create::{create, CreateRequest, Layout};
-use crate::testing::{lines, plant, tree, Watch};
+use crate::testing::{lines, plant, tree, MemoryArchive, Watch};
 
 fn options(format: ArchiveFormat) -> CreateOptions {
     CreateOptions {
@@ -630,4 +630,225 @@ fn a_selection_that_picks_nothing_is_an_error() {
             }
         );
     }
+}
+
+#[test]
+fn the_size_is_the_file_and_a_missing_entry_is_not_read() {
+    let root = TempDir::new().unwrap();
+    let path = packed(root.path(), "photos.zip", options(ArchiveFormat::Zip));
+    let silent = OpContext::silent();
+    let mut archive = open(&path);
+    assert_eq!(archive.size(), fs::metadata(&path).unwrap().len());
+    let entries = archive.entries(&silent).unwrap();
+    let folder = entries.iter().find(|entry| entry.meta.is_dir()).unwrap();
+    match archive.read(folder.index, 8, &silent) {
+        Ok((bytes, cut)) => assert!(bytes.is_empty() && !cut),
+        Err(error) => assert_eq!(error.code, "nothingMatched"),
+    }
+    assert_eq!(
+        archive.read(u64::MAX, 8, &silent).unwrap_err().code,
+        "nothingMatched"
+    );
+}
+
+#[test]
+fn a_survey_lists_only_the_first_thousand_failures() {
+    let mut survey = Survey::default();
+    for index in 0..=FAILED_LISTED as u64 {
+        survey.fail(
+            index,
+            format!("f{index}"),
+            Error::new("damagedEntry").with("name", format!("f{index}")),
+        );
+        survey.fail(index, format!("again{index}"), Error::new("damagedEntry"));
+    }
+    assert_eq!(survey.tested.failed.len(), FAILED_LISTED);
+    assert_eq!(survey.tested.failed_total, FAILED_LISTED as u64 + 1);
+}
+
+#[test]
+fn a_listed_sum_that_does_not_match_the_content_is_damage() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("memory.zip");
+    fs::write(&path, b"not used").unwrap();
+    let mut memory = MemoryArchive::new().file("a.txt", b"hello");
+    memory.has_index = true;
+    memory.crc32 = Some(1);
+    let mut archive = Archive::opened(boxit_codecs::Opened {
+        format: ArchiveFormat::Zip,
+        reader: Box::new(memory),
+        size: 8,
+        volumes: 1,
+        path,
+    });
+    let tested = archive
+        .test(
+            &Selection::All,
+            TestOptions { sums: true },
+            &OpContext::silent(),
+        )
+        .unwrap();
+    assert_eq!(tested.failed_total, 1);
+}
+
+#[test]
+fn a_read_that_is_interrupted_goes_on_and_one_that_breaks_is_damage() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("memory.zip");
+    fs::write(&path, b"not used").unwrap();
+    let mut memory = MemoryArchive::new().file("a.txt", b"hello");
+    memory.has_index = true;
+    memory.interrupt = true;
+    let mut archive = Archive::opened(boxit_codecs::Opened {
+        format: ArchiveFormat::Zip,
+        reader: Box::new(memory),
+        size: 8,
+        volumes: 1,
+        path: path.clone(),
+    });
+    let tested = archive
+        .test(
+            &Selection::All,
+            TestOptions::default(),
+            &OpContext::silent(),
+        )
+        .unwrap();
+    assert_eq!(tested.files, 1);
+    let (content, cut) = archive.read(0, 16, &OpContext::silent()).unwrap();
+    assert_eq!((content.as_slice(), cut), (b"hello".as_slice(), false));
+
+    let mut memory = MemoryArchive::new().file("a.txt", b"hello");
+    memory.has_index = true;
+    memory.break_read = true;
+    let mut archive = Archive::opened(boxit_codecs::Opened {
+        format: ArchiveFormat::Zip,
+        reader: Box::new(memory),
+        size: 8,
+        volumes: 1,
+        path,
+    });
+    assert_eq!(
+        archive
+            .test(
+                &Selection::All,
+                TestOptions::default(),
+                &OpContext::silent(),
+            )
+            .err()
+            .unwrap()
+            .code,
+        "damaged"
+    );
+    assert_eq!(
+        archive
+            .read(0, 16, &OpContext::silent())
+            .err()
+            .unwrap()
+            .code,
+        "damaged"
+    );
+}
+
+#[test]
+fn a_repair_sets_locked_files_apart_and_keeps_a_wrong_password_as_doubt() {
+    let root = TempDir::new().unwrap();
+    let locked = packed(
+        root.path(),
+        "locked.zip",
+        CreateOptions {
+            password: Some(Password::from("open sesame")),
+            ..options(ArchiveFormat::Zip)
+        },
+    );
+    let mut archive = open(&locked);
+    let survey = archive
+        .survey(
+            &Selection::All,
+            TestOptions::default(),
+            Purpose::Repair,
+            &OpContext::silent(),
+        )
+        .unwrap();
+    assert!(survey.tested.files == 0 || !survey.unchecked.is_empty());
+
+    let path = root.path().join("locked.rar");
+    fs::write(
+        &path,
+        include_bytes!("../../../boxit-codecs/fixtures/rar4-locked.rar"),
+    )
+    .unwrap();
+    let mut archive = Archive::open(
+        &path,
+        OpenOptions {
+            password: Some(Password::from("wrong")),
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    let survey = archive.survey(
+        &Selection::All,
+        TestOptions::default(),
+        Purpose::Repair,
+        &OpContext::silent(),
+    );
+    match survey {
+        Ok(survey) => assert!(survey.tested.failed_total > 0 || !survey.unchecked.is_empty()),
+        Err(error) => assert!(
+            matches!(
+                error.code.as_str(),
+                "damagedOrWrongPassword" | "wrongPassword" | "damaged"
+            ),
+            "{error}"
+        ),
+    }
+}
+
+#[test]
+fn damage_without_a_name_and_a_password_that_locks_nothing_stop_the_survey() {
+    let root = TempDir::new().unwrap();
+    let path = root.path().join("memory.zip");
+    fs::write(&path, b"not used").unwrap();
+
+    let mut memory = MemoryArchive::new().file("a.txt", b"hello");
+    memory.has_index = true;
+    memory.fail_code = Some("damagedEntry");
+    memory.fail_name = Some("ghost.txt");
+    let mut archive = Archive::opened(boxit_codecs::Opened {
+        format: ArchiveFormat::Zip,
+        reader: Box::new(memory),
+        size: 8,
+        volumes: 1,
+        path: path.clone(),
+    });
+    let error = archive
+        .survey(
+            &Selection::All,
+            TestOptions::default(),
+            Purpose::Test,
+            &OpContext::silent(),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "damagedEntry");
+
+    let mut memory = MemoryArchive::new().file("a.txt", b"hello");
+    memory.has_index = true;
+    memory.fail_code = Some("passwordRequired");
+    let mut archive = Archive::opened(boxit_codecs::Opened {
+        format: ArchiveFormat::Zip,
+        reader: Box::new(memory),
+        size: 8,
+        volumes: 1,
+        path,
+    });
+    let error = archive
+        .survey(
+            &Selection::All,
+            TestOptions::default(),
+            Purpose::Repair,
+            &OpContext::silent(),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "passwordRequired");
 }

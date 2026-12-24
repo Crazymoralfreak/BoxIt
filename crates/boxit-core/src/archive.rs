@@ -404,4 +404,125 @@ mod tests {
         assert_eq!(Budget::with_threads(0).threads, 1);
         assert_eq!(Budget::with_threads(8).threads, 8);
     }
+
+    #[test]
+    fn default_reader_hooks_leave_comments_and_non_solid_ties_empty() {
+        struct Hollow;
+        struct Drain;
+
+        impl EntrySink for Drain {
+            fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl ArchiveReader for Hollow {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::default()
+            }
+
+            fn entries(&mut self, _ctx: &OpContext) -> Result<Vec<Entry>> {
+                Ok(vec![Entry {
+                    index: 0,
+                    meta: EntryMeta::file("a", 1),
+                    ..Entry::default()
+                }])
+            }
+
+            fn extract(
+                &mut self,
+                _pick: &Selection,
+                sink: &dyn EntrySink,
+                _ctx: &OpContext,
+            ) -> Result<()> {
+                let entry = Entry {
+                    index: 0,
+                    meta: EntryMeta::file("a", 1),
+                    ..Entry::default()
+                };
+                sink.accept(&entry, &mut std::io::Cursor::new(b"x"))
+            }
+        }
+
+        let mut reader = Hollow;
+        let ctx = OpContext::silent();
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 1);
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+        assert_eq!(reader.comment(&ctx).unwrap(), None);
+        assert_eq!(reader.tied(0, &ctx).unwrap(), Vec::<u64>::new());
+        assert_eq!(
+            reader
+                .rewrite(
+                    Changes::none(ArchiveFormat::Zip),
+                    &mut std::io::Cursor::new(Vec::new()),
+                    &ctx
+                )
+                .unwrap_err()
+                .code,
+            "cannotModify"
+        );
+        let progress = NoProgress;
+        progress.total(Some(1), Some(1));
+        progress.entry("a");
+        progress.advance(1);
+        progress.entry_done("a");
+        progress.finalizing(1);
+        progress.end_file(0, false);
+        assert_eq!(FileProgress::new(&progress, "a", Some(1)).bytes(), 0);
+    }
+
+    #[test]
+    fn solid_ties_list_later_indexes() {
+        struct Solid;
+        struct Drain;
+
+        impl EntrySink for Drain {
+            fn accept(&self, _entry: &Entry, _data: &mut dyn Read) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        impl ArchiveReader for Solid {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    solid: true,
+                    ..Capabilities::default()
+                }
+            }
+
+            fn entries(&mut self, _ctx: &OpContext) -> Result<Vec<Entry>> {
+                Ok((0..3)
+                    .map(|index| Entry {
+                        index,
+                        meta: EntryMeta::file(format!("{index}"), 1),
+                        ..Entry::default()
+                    })
+                    .collect())
+            }
+
+            fn extract(
+                &mut self,
+                _pick: &Selection,
+                sink: &dyn EntrySink,
+                _ctx: &OpContext,
+            ) -> Result<()> {
+                for index in 0..3 {
+                    let entry = Entry {
+                        index,
+                        meta: EntryMeta::file(format!("{index}"), 1),
+                        ..Entry::default()
+                    };
+                    sink.accept(&entry, &mut std::io::Cursor::new(b"x"))?;
+                }
+                Ok(())
+            }
+        }
+
+        let mut reader = Solid;
+        let ctx = OpContext::silent();
+        assert_eq!(reader.entries(&ctx).unwrap().len(), 3);
+        reader.extract(&Selection::All, &Drain, &ctx).unwrap();
+        assert_eq!(reader.tied(0, &ctx).unwrap(), vec![1, 2]);
+        assert_eq!(reader.tied(2, &ctx).unwrap(), Vec::<u64>::new());
+    }
 }

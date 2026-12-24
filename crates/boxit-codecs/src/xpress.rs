@@ -300,6 +300,10 @@ pub(crate) mod tests {
             },
         ]);
         assert_eq!(decode(&early, &mut output[..4]), Err(BAD_MATCH));
+        // The reader walked past the end of the data after the chunk was filled.
+        let table_only = pack(&[Item::Byte(b'a')]);
+        let mut wide = vec![0u8; 64];
+        let _ = decode(&table_only[..TABLE], &mut wide);
     }
 
     proptest! {

@@ -13,9 +13,11 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, DirEntry, File, Metadata, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use boxit_codecs::volumes;
 use boxit_core::archive::FileProgress;
@@ -29,6 +31,7 @@ use serde::Serialize;
 use crate::extract::STAGING_PREFIX;
 use crate::fsx::{self, Existing};
 use crate::guarded::guarded;
+use crate::profiling::{Phase, Phases};
 
 pub use self::output::Layout;
 use self::output::{Cut, Tail};
@@ -112,6 +115,12 @@ fn at(error: io::Error, path: &Path) -> Error {
     Error::from(error).with("path", fsx::display(path))
 }
 
+/// Shared once for the whole tree, not one set of counters per source.
+struct Inputs {
+    ctx: OpContext,
+    phases: Phases,
+}
+
 /// A file on the disk as the content of an entry. It is opened when the
 /// format gets to it and not before: a tree of a million files does not
 /// hold a million handles.
@@ -119,7 +128,7 @@ struct DiskFile {
     path: PathBuf,
     name: String,
     size: Option<u64>,
-    ctx: Arc<OpContext>,
+    inputs: Arc<Inputs>,
 }
 
 struct Counted<'a> {
@@ -130,8 +139,12 @@ struct Counted<'a> {
 
 impl Read for Counted<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.source.ctx.checkpoint().map_err(Error::into_io)?;
-        match self.file.read(buffer) {
+        let inputs = &self.source.inputs;
+        inputs.ctx.checkpoint().map_err(Error::into_io)?;
+        match inputs
+            .phases
+            .measure(Phase::Read, || self.file.read(buffer))
+        {
             Ok(0) if !buffer.is_empty() => {
                 self.progress.finish();
                 Ok(0)
@@ -159,12 +172,16 @@ impl Drop for Counted<'_> {
 
 impl DataSource for DiskFile {
     fn open(&self) -> Result<Box<dyn Read + Send + '_>> {
-        self.ctx.checkpoint()?;
-        let file = fsx::open_sequential(&self.path).map_err(|error| at(error, &self.path))?;
+        self.inputs.ctx.checkpoint()?;
+        let file = self
+            .inputs
+            .phases
+            .measure(Phase::Read, || fsx::open_sequential(&self.path))
+            .map_err(|error| at(error, &self.path))?;
         Ok(Box::new(Counted {
             file,
             source: self,
-            progress: FileProgress::new(self.ctx.progress.as_ref(), &self.name, self.size),
+            progress: FileProgress::new(self.inputs.ctx.progress.as_ref(), &self.name, self.size),
         }))
     }
 }
@@ -302,6 +319,49 @@ pub(crate) fn stage(destination: &Path, first: &Path, overwrite: bool) -> Result
     })
 }
 
+/// Measure below the buffer, including its final drain, not every small
+/// write of a header by the format.
+struct TimedOutput<'a, W> {
+    inner: W,
+    phases: &'a Phases,
+}
+
+impl<W: Write> Write for TimedOutput<'_, W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.phases
+            .measure(Phase::Write, || self.inner.write(buffer))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.phases.measure(Phase::Write, || self.inner.flush())
+    }
+}
+
+impl<W: Seek> Seek for TimedOutput<'_, W> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+fn pack<W: Write + Seek + Send>(
+    output: W,
+    items: Vec<Item>,
+    options: &CreateOptions,
+    ctx: &OpContext,
+    phases: &Phases,
+) -> Result<W> {
+    if !phases.enabled() {
+        return write(output, items, options, ctx);
+    }
+    phases.measure(Phase::Pack, || {
+        let output = TimedOutput {
+            inner: output,
+            phases,
+        };
+        write(output, items, options, ctx).map(|output| output.inner)
+    })
+}
+
 /// Writes the archive into what stands for its file, and gives that back
 /// with everything the format wrote in it.
 fn write<W: Write + Seek + Send>(
@@ -333,15 +393,55 @@ pub(crate) struct Gathered {
     bytes_known: bool,
 }
 
+/// A pool for walking the sources. The system may refuse a thread while
+/// many operations start at once; then the walk tries again with fewer.
+fn walk_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    let mut threads = threads.max(1);
+    let mut pause = Duration::from_millis(20);
+    for attempt in 0..6 {
+        match ThreadPoolBuilder::new().num_threads(threads).build() {
+            Ok(pool) => return Ok(pool),
+            Err(error) if attempt < 5 && pool_unavailable(&error) => {
+                thread::sleep(pause);
+                pause *= 2;
+                if attempt >= 2 {
+                    threads = (threads / 2).max(1);
+                }
+            }
+            Err(error) => return Err(Error::new("internal").detail(error)),
+        }
+    }
+    unreachable!("the last attempt returns the failure of the pool")
+}
+
+fn pool_unavailable(error: &rayon::ThreadPoolBuildError) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || matches!(io.raw_os_error(), Some(11 | 35));
+        }
+        cause = current.source();
+    }
+    error.to_string().contains("temporarily unavailable")
+}
+
 /// The sources as entries, skipping the paths in `skip`. An empty result is
 /// not an error: the caller decides whether nothing to add is a failure.
 pub(crate) fn gather(sources: &[PathBuf], skip: &[PathBuf], ctx: &OpContext) -> Result<Gathered> {
+    gather_with_phases(sources, skip, ctx, &Phases::default())
+}
+
+fn gather_with_phases(
+    sources: &[PathBuf],
+    skip: &[PathBuf],
+    ctx: &OpContext,
+    phases: &Phases,
+) -> Result<Gathered> {
     let walk = Walk { skip, ctx };
-    let found = ThreadPoolBuilder::new()
-        .num_threads(ctx.budget.threads)
-        .build()
-        .map_err(|error| Error::new("internal").detail(error))?
-        .install(|| walk.all(sources))?;
+    let found = walk_pool(ctx.budget.threads)?.install(|| walk.all(sources))?;
     let mut gathered = Gathered {
         items: Vec::with_capacity(found.len()),
         files: 0,
@@ -350,7 +450,10 @@ pub(crate) fn gather(sources: &[PathBuf], skip: &[PathBuf], ctx: &OpContext) -> 
         bytes: 0,
         bytes_known: true,
     };
-    let ctx = Arc::new(ctx.clone());
+    let inputs = Arc::new(Inputs {
+        ctx: ctx.clone(),
+        phases: phases.clone(),
+    });
     for Found { meta, path } in found {
         match meta.kind {
             EntryKind::File => {
@@ -364,7 +467,7 @@ pub(crate) fn gather(sources: &[PathBuf], skip: &[PathBuf], ctx: &OpContext) -> 
                     path,
                     name: meta.path.clone(),
                     size: meta.size,
-                    ctx: Arc::clone(&ctx),
+                    inputs: Arc::clone(&inputs),
                 };
                 gathered.items.push(Item::new(meta, data));
             }
@@ -392,6 +495,7 @@ pub fn create(request: &CreateRequest, ctx: &OpContext) -> Result<Created> {
     {
         return Err(Error::new("cannotUnpackItself").with("format", request.options.format.id()));
     }
+    let phases = Phases::from_env();
     let (destination, first, mut partial) = output(request)?;
     let mut ctx = ctx.clone();
     if request.options.threads > 0 {
@@ -411,7 +515,9 @@ pub fn create(request: &CreateRequest, ctx: &OpContext) -> Result<Created> {
         if matches!(request.layout, Layout::Volumes(_)) {
             skip.append(&mut output::standing(&destination));
         }
-        let gathered = gather(&request.sources, &skip, ctx)?;
+        let gathered = phases.measure(Phase::Walk, || {
+            gather_with_phases(&request.sources, &skip, ctx, &phases)
+        })?;
         if gathered.items.is_empty() {
             return Err(Error::new("nothingToAdd"));
         }
@@ -430,10 +536,16 @@ pub fn create(request: &CreateRequest, ctx: &OpContext) -> Result<Created> {
         if let Layout::Volumes(size) = request.layout {
             fs::create_dir(&partial.path).map_err(failed)?;
             let cut = Cut::new(partial.path.clone(), size)?;
-            let cut = write(cut, items, options, ctx)
+            let cut = pack(cut, items, options, ctx, &phases)
                 .map_err(|error| error.with("path", fsx::display(&first)))?;
-            (created.volumes, created.packed) = cut.finish().map_err(failed)?;
-            output::place(&partial.path, created.volumes, &destination).map_err(failed)?;
+            (created.volumes, created.packed) = phases
+                .measure(Phase::Write, || cut.finish())
+                .map_err(failed)?;
+            phases
+                .measure(Phase::Commit, || {
+                    output::place(&partial.path, created.volumes, &destination)
+                })
+                .map_err(failed)?;
             // The volumes are in their places; what is left is the folder
             // they were written in, with the volumes they replaced.
             partial.placed = true;
@@ -442,31 +554,81 @@ pub fn create(request: &CreateRequest, ctx: &OpContext) -> Result<Created> {
             }
             return Ok(());
         }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial.path)
+        let mut file = phases
+            .measure(Phase::CreateFiles, || {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&partial.path)
+            })
             .map_err(failed)?;
         let file = if let Layout::SelfExtracting(module) = &request.layout {
             let mut module = fsx::open_sequential(module)
                 .map_err(|error| Error::new("moduleMissing").detail(error))?;
-            io::copy(&mut module, &mut file).map_err(failed)?;
+            phases
+                .measure(Phase::Write, || io::copy(&mut module, &mut file))
+                .map_err(failed)?;
             let tail = Tail::new(file).map_err(failed)?;
-            write(tail, items, options, ctx)?.into_file()
+            pack(tail, items, options, ctx, &phases)?.into_file()
         } else {
-            write(file, items, options, ctx)?
+            pack(file, items, options, ctx, &phases)?
         };
         // The rename must not come before the data: after a power failure
         // an archive with the right name and no content is worse than none.
-        file.sync_all().map_err(failed)?;
+        phases
+            .measure(Phase::Write, || file.sync_all())
+            .map_err(failed)?;
         created.packed = file.metadata()?.len();
         drop(file);
-        fs::rename(&partial.path, &destination).map_err(failed)?;
+        phases
+            .measure(Phase::Commit, || fs::rename(&partial.path, &destination))
+            .map_err(failed)?;
         partial.placed = true;
         Ok(())
     })?;
+    phases.report("pack");
     Ok(created)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn phase_timing_keeps_the_archive_bytes_and_is_local_to_one_operation() {
+    let root = tempfile::tempdir().unwrap();
+    let sources = [root.path().join("input")];
+    fs::write(&sources[0], vec![42; OUTPUT_BUFFER + 1]).unwrap();
+    let ctx = OpContext::silent();
+    let options = CreateOptions::new(ArchiveFormat::Tar);
+    let archive = |phases: &Phases| {
+        let gathered = gather_with_phases(&sources, &[], &ctx, phases).unwrap();
+        pack(
+            io::Cursor::new(Vec::new()),
+            gathered.items,
+            &options,
+            &ctx,
+            phases,
+        )
+        .unwrap()
+        .into_inner()
+    };
+    let off = Phases::default();
+    let on = Phases::new(true);
+    assert!(archive(&off) == archive(&on));
+    assert_eq!(off.diagnostic("pack"), None);
+    let line = on.diagnostic("pack").unwrap();
+    assert!(line.starts_with("BOXIT_BENCH_PHASES op=pack "));
+    for key in ["read_ns=", "pack_ns=", "write_ns="] {
+        let value = line
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix(key))
+            .unwrap();
+        assert!(value.parse::<u64>().unwrap() > 0, "{line}");
+    }
+    assert!(line.contains(" unpack_ns=0 "));
+    assert!(Phases::new(true)
+        .diagnostic("pack")
+        .unwrap()
+        .contains(" pack_ns=0 "));
+    on.report("pack");
+}

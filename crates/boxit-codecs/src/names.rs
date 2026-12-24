@@ -260,6 +260,9 @@ mod tests {
         }
         assert_eq!(NameEncoding::from_label("auto"), Some(NameEncoding::Auto));
         assert_eq!(NameEncoding::from_label("no-such-thing"), None);
+        let named = NameEncoding::from_label("utf-8").unwrap();
+        assert_eq!(named.label(), "utf-8");
+        assert!(matches!(named, NameEncoding::Named(_)));
     }
 
     #[test]
@@ -281,5 +284,13 @@ mod tests {
         let name = b"caf\x82.txt";
         let decoder = decoder(&[name], None);
         assert_eq!(decoder.decode(name, false), "café.txt");
+    }
+
+    #[test]
+    fn every_encoding_has_a_label() {
+        assert_eq!(NameEncoding::Auto.label(), "auto");
+        assert_eq!(NameEncoding::Cp437.label(), CP437);
+        let named = NameEncoding::from_label("utf-8").unwrap();
+        assert_eq!(named.label(), "utf-8");
     }
 }

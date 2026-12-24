@@ -8,23 +8,45 @@
 #   pwsh scripts/bench-vs-7zip.ps1 -Cli target/release/boxit-cli.exe
 #   pwsh scripts/bench-vs-7zip.ps1 -Cli ... -Small          a few megabytes, to try the script
 #   pwsh scripts/bench-vs-7zip.ps1 -Cli ... -Report out.json
+#
+# Release profile (Linux): one complete matrix set, own archives for each
+# participant, alternating repetitions and verified trees. The legacy
+# best-of-N benchmark below stays unchanged.
 
 param(
     [Parameter(Mandatory = $true)][string]$Cli,
     [string]$Work = (Join-Path ([IO.Path]::GetTempPath()) "boxit-vs-7zip"),
     [int]$Runs = 3,
     [switch]$Small,
-    [string]$Report = ""
+    [string]$Report = "",
+    [ValidateSet("historical", "release")][string]$Profile = "historical",
+    [string]$Set = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+function Resolve-SevenZip {
+    foreach ($name in @("7zz", "7z", "7za")) {
+        $found = Get-Command $name -ErrorAction SilentlyContinue
+        if ($found) { return $found.Source }
+    }
+    throw "7-Zip was not found on the PATH"
+}
+
+if ($Profile -eq "release") {
+    if (-not $Set -or -not $Report -or $Small -or $PSBoundParameters.ContainsKey("Runs")) {
+        throw "Release requires -Set and -Report and uses a fixed scale and repetition count"
+    }
+    $sevenZip = Resolve-SevenZip
+    node "$PSScriptRoot/bench-comparison.mjs" $Set $Cli $sevenZip $Report
+    if ($LASTEXITCODE -ne 0) { throw "Comparison failed for $Set" }
+    return
+}
+
 # A splatted "--flag" is handed to a native program as a bare "-" on current
 # Windows PowerShell. The flags below are written out so they arrive whole.
 
-$sevenZip = @("7z", "7zz", "7za") |
-    Where-Object { Get-Command $_ -ErrorAction SilentlyContinue } |
-    Select-Object -First 1
-if (-not $sevenZip) { throw "7-Zip was not found on the PATH" }
+$sevenZip = Resolve-SevenZip
 $Cli = (Resolve-Path $Cli).Path
 
 # The best time of several runs: the others were slowed down by something

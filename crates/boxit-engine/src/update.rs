@@ -69,7 +69,7 @@ pub fn update(request: &UpdateRequest, options: OpenOptions, ctx: &OpContext) ->
             _ => error,
         })?;
     let format = archive.format();
-    if !format.can_write() {
+    if !crate::formats::can_update(format) {
         return Err(Error::new("cannotModify").with("format", format.id()));
     }
     let entries = archive.entries(ctx)?;

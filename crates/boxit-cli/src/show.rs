@@ -187,6 +187,13 @@ pub(crate) fn listing(language: &str, listing: &Listing) {
 mod tests {
     use super::*;
 
+    struct Broken;
+    impl Serialize for Broken {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot encode"))
+        }
+    }
+
     #[test]
     fn sizes_are_shown_in_the_unit_that_fits() {
         assert_eq!(size("en", 0), "0 B");
@@ -219,5 +226,64 @@ mod tests {
         assert_eq!(shown.len(), 16, "{shown}");
         assert!(shown.starts_with("2023-11-1"), "{shown}");
         assert_eq!(local_time(Timestamp::from_seconds(i64::MAX)), None);
+    }
+
+    #[test]
+    fn a_listing_shows_links_comments_volumes_and_flags() {
+        use std::borrow::Cow;
+
+        use boxit_core::{ArchiveFormat, Entry, EntryMeta};
+        use boxit_engine::archive::Listing;
+
+        let shown = Listing {
+            path: String::from("notes.zip"),
+            format: ArchiveFormat::Zip,
+            size: 2048,
+            volumes: 3,
+            solid: true,
+            parallel: false,
+            encrypted: true,
+            comment: Some(String::from("line1\nwith\u{1b}ctrl")),
+            files: 2,
+            folders: 1,
+            bytes: 100,
+            entries: vec![
+                Entry {
+                    index: 0,
+                    meta: EntryMeta::file("docs/a.txt", 40),
+                    packed_size: Some(20),
+                    method: Some(Cow::Borrowed("store")),
+                    encrypted: true,
+                    crc32: None,
+                    comment: None,
+                },
+                Entry {
+                    index: 1,
+                    meta: EntryMeta::directory("docs"),
+                    packed_size: None,
+                    method: None,
+                    encrypted: false,
+                    crc32: None,
+                    comment: None,
+                },
+                Entry {
+                    index: 2,
+                    meta: EntryMeta::symlink("link", "docs/a.txt"),
+                    packed_size: None,
+                    method: None,
+                    encrypted: false,
+                    crc32: None,
+                    comment: None,
+                },
+            ],
+        };
+        listing("en", &shown);
+    }
+
+    #[test]
+    fn json_that_cannot_be_encoded_is_reported() {
+        print_json(&f64::NAN);
+        print_json(&f64::INFINITY);
+        print_json(&Broken);
     }
 }

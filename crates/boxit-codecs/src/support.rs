@@ -345,11 +345,41 @@ pub(crate) fn read_link_target(data: &mut dyn Read) -> io::Result<String> {
 
 /// The number of threads an operation may use, as a pool for `rayon`.
 pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads.max(1))
-        .thread_name(|index| format!("boxit-work-{index}"))
-        .build()
-        .map_err(|error| Error::new("internal").detail(error))
+    let mut threads = threads.max(1);
+    let mut pause = std::time::Duration::from_millis(20);
+    for attempt in 0..6 {
+        match rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("boxit-work-{index}"))
+            .build()
+        {
+            Ok(pool) => return Ok(pool),
+            Err(error) if attempt < 5 && pool_unavailable(&error) => {
+                std::thread::sleep(pause);
+                pause *= 2;
+                if attempt >= 2 {
+                    threads = (threads / 2).max(1);
+                }
+            }
+            Err(error) => return Err(Error::new("internal").detail(error)),
+        }
+    }
+    unreachable!("the last attempt returns the failure of the pool")
+}
+
+/// Whether the system refused a worker thread for the moment.
+fn pool_unavailable(error: &rayon::ThreadPoolBuildError) -> bool {
+    let mut cause: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = cause {
+        if let Some(io) = current.downcast_ref::<io::Error>() {
+            return matches!(
+                io.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) || matches!(io.raw_os_error(), Some(11 | 35));
+        }
+        cause = current.source();
+    }
+    error.to_string().contains("temporarily unavailable")
 }
 
 #[cfg(test)]
@@ -477,6 +507,81 @@ mod tests {
     }
 
     #[test]
+    fn a_date_that_does_not_exist_is_not_a_time() {
+        assert!(from_local(Civil {
+            year: 2023,
+            month: 13,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        })
+        .is_none());
+        assert!(from_local(Civil {
+            year: 2023,
+            month: 1,
+            day: 1,
+            hour: 24,
+            minute: 0,
+            second: 0,
+        })
+        .is_none());
+        let _ = from_local(Civil {
+            year: 2024,
+            month: 3,
+            day: 10,
+            hour: 2,
+            minute: 30,
+            second: 0,
+        });
+        let _ = from_local(Civil {
+            year: 2023,
+            month: 3,
+            day: 26,
+            hour: 2,
+            minute: 30,
+            second: 0,
+        });
+        assert!(to_local(Timestamp {
+            seconds: i64::MAX,
+            nanos: 0,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn copy_retries_an_interrupted_read_and_reports_the_rest() {
+        struct Once {
+            interrupted: bool,
+            data: &'static [u8],
+        }
+        impl Read for Once {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = self.data.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&self.data[..count]);
+                self.data = &self.data[count..];
+                Ok(count)
+            }
+        }
+        let mut output = Vec::new();
+        copy(
+            &mut Once {
+                interrupted: false,
+                data: b"abc",
+            },
+            &mut output,
+            &OpContext::silent(),
+        )
+        .unwrap();
+        assert_eq!(output, b"abc");
+        assert!(copy(&mut Breaks(0), &mut Vec::new(), &OpContext::silent()).is_err());
+    }
+
+    #[test]
     fn local_time_round_trips() {
         let time = Timestamp::from_seconds(1_700_000_000);
         let civil = to_local(time).unwrap();
@@ -569,5 +674,19 @@ mod tests {
         assert_eq!(read_link_target(&mut &b"../x"[..]).unwrap(), "../x");
         let long = vec![b'a'; MAX_LINK_TARGET as usize + 1];
         assert!(read_link_target(&mut long.as_slice()).is_err());
+    }
+
+    #[test]
+    fn a_system_error_keeps_its_code() {
+        struct Coded;
+        impl Read for Coded {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(5))
+            }
+        }
+        let mut watched = Watched::new(Coded);
+        let mut buf = [0u8; 1];
+        assert!(watched.read(&mut buf).is_err());
+        assert!(watched.failure().is_some());
     }
 }

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub const BOXIT_MAGIC: &[u8; 8] = b"BOXIT\r\n\x1a";
+
 /// A compression that wraps one stream of bytes: a single file or a tar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -21,6 +23,8 @@ pub enum Stream {
 pub enum ArchiveFormat {
     #[serde(rename = "zip")]
     Zip,
+    #[serde(rename = "boxit")]
+    BoxIt,
     #[serde(rename = "7z")]
     SevenZ,
     #[serde(rename = "tar")]
@@ -63,9 +67,10 @@ pub enum ArchiveFormat {
 }
 
 impl ArchiveFormat {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Zip,
         Self::SevenZ,
+        Self::BoxIt,
         Self::Tar,
         Self::TarGz,
         Self::TarBz2,
@@ -104,6 +109,7 @@ impl ArchiveFormat {
                 "zip", "zipx", "jar", "war", "ear", "apk", "ipa", "xpi", "epub",
             ],
             Self::SevenZ => &["7z"],
+            Self::BoxIt => &["boxit"],
             Self::Tar => &["tar", "gtar", "ustar"],
             Self::TarGz => &["tar.gz", "tgz", "taz"],
             Self::TarBz2 => &["tar.bz2", "tbz2", "tbz", "tb2"],
@@ -200,6 +206,7 @@ impl ArchiveFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signature {
     Zip,
+    BoxIt,
     SevenZ,
     Tar,
     Stream(Stream),
@@ -263,6 +270,7 @@ fn is_lha_header(head: &[u8]) -> bool {
 /// [`SNIFF_LENGTH`] bytes; a shorter one recognizes what it can.
 pub fn sniff(head: &[u8]) -> Option<Signature> {
     const MARKS: &[(&[u8], Signature)] = &[
+        (BOXIT_MAGIC, Signature::BoxIt),
         (b"PK\x03\x04", Signature::Zip),
         // An archive with no entries starts with the end record.
         (b"PK\x05\x06", Signature::Zip),
@@ -320,6 +328,7 @@ impl Signature {
     pub fn format(self, name: &str) -> ArchiveFormat {
         match self {
             Self::Zip => ArchiveFormat::Zip,
+            Self::BoxIt => ArchiveFormat::BoxIt,
             Self::SevenZ => ArchiveFormat::SevenZ,
             Self::Tar => ArchiveFormat::Tar,
             Self::Stream(stream) => {

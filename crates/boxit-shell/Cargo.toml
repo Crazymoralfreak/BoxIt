@@ -10,7 +10,7 @@ repository.workspace = true
 
 [lib]
 name = "boxit_shell"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 serde_json.workspace = true

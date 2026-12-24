@@ -41,7 +41,7 @@ const FORMATS: [ArchiveFormat; 8] = [
 fn corpus(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("corpus");
     group.sample_size(10);
-    for set in Set::ALL {
+    for set in Set::HISTORICAL {
         let files = set.files(Scale::Small);
         group.throughput(Throughput::Bytes(total_size(&files)));
         group.bench_function(set.name(), |bencher| {
@@ -123,13 +123,19 @@ impl EntrySink for Drain {
 fn formats(criterion: &mut Criterion) {
     let ctx = OpContext::silent();
     let folder = TempDir::new().expect("a temporary folder");
-    let sets = Set::ALL.map(|set| (set, Loaded::new(set)));
+    // Keep weekly series unchanged. Only disk benchmarks run the stress
+    // sets: loading the >4 GiB file here would defeat the streaming test.
+    let sets = Set::HISTORICAL.map(|set| (set, Loaded::new(set)));
+    let mut formats = FORMATS.to_vec();
+    if std::env::var("BOXIT_BENCH_PROFILE").as_deref() == Ok("release") {
+        formats.push(ArchiveFormat::BoxIt);
+    }
 
     let mut group = criterion.benchmark_group("create");
     group.sample_size(10);
     for (set, loaded) in &sets {
         group.throughput(Throughput::Bytes(loaded.bytes));
-        for format in FORMATS {
+        for &format in &formats {
             group.bench_function(BenchmarkId::new(format.id(), set.name()), |bencher| {
                 bencher.iter(|| black_box(loaded.pack(format, &ctx).len()));
             });
@@ -141,7 +147,7 @@ fn formats(criterion: &mut Criterion) {
     group.sample_size(10);
     for (set, loaded) in &sets {
         group.throughput(Throughput::Bytes(loaded.bytes));
-        for format in FORMATS {
+        for &format in &formats {
             let path = folder
                 .path()
                 .join(format!("{}.{}", set.name(), format.id()));

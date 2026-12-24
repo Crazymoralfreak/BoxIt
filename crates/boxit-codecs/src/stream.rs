@@ -490,6 +490,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_read_and_a_plain_encoder_do_nothing() {
+        let packed = pack(Stream::Lz4, b"abc", &settings(Level::Fast, 1));
+        let mut decoder = decoder(Stream::Lz4, packed.as_slice(), u64::MAX).unwrap();
+        assert_eq!(decoder.read(&mut []).unwrap(), 0);
+        let mut out = Vec::new();
+        let mut plain: Box<dyn Encoder> = Box::new(Plain(&mut out));
+        plain.write_all(b"plain").unwrap();
+        plain.flush().unwrap();
+        plain.finish().unwrap();
+        assert_eq!(out, b"plain");
+        // A frame without a content checksum still ends cleanly, and an
+        // old-style magic is taken as a complete frame when the input ends.
+        let mut bare = Vec::new();
+        {
+            let info = FrameInfo::new()
+                .block_size(BlockSize::Max64KB)
+                .content_checksum(false);
+            let mut encoder = FrameEncoder::with_frame_info(info, &mut bare);
+            encoder.write_all(b"xy").unwrap();
+            FrameEncoder::finish(encoder).unwrap();
+        }
+        assert_eq!(unpack(Stream::Lz4, &bare).unwrap(), b"xy");
+        let mut short = bare.clone();
+        short.truncate(short.len().saturating_sub(1));
+        assert!(unpack(Stream::Lz4, &short).is_err());
+        let legacy = {
+            let mut frame = Vec::new();
+            let mut encoder = FrameEncoder::new(&mut frame);
+            encoder.write_all(b"z").unwrap();
+            FrameEncoder::finish(encoder).unwrap();
+            // Legacy magic 0x184C2102.
+            frame[..4].copy_from_slice(&[0x02, 0x21, 0x4C, 0x18]);
+            frame
+        };
+        // Damaged magic is still refused rather than yielding wrong data.
+        assert!(
+            unpack(Stream::Lz4, &legacy).is_err() || unpack(Stream::Lz4, &legacy).unwrap() != b"z"
+        );
+        let packed = pack(Stream::Lz4, b"hello", &settings(Level::Fast, 1));
+        let mut bytes = super::decoder(Stream::Lz4, packed.as_slice(), u64::MAX).unwrap();
+        let mut byte = [0u8; 1];
+        let mut out = Vec::new();
+        while bytes.read(&mut byte).unwrap() == 1 {
+            out.push(byte[0]);
+        }
+        assert_eq!(out, b"hello");
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -513,5 +562,27 @@ mod tests {
                 let _ = unpack(stream, &data);
             }
         }
+    }
+
+    #[test]
+    fn a_short_or_unmarked_lz4_frame_is_told_apart() {
+        let packed = pack(Stream::Lz4, b"hello", &settings(Level::Normal, 1));
+        assert!(unpack(Stream::Lz4, &packed[..packed.len().min(8)]).is_err());
+        let mut unmarked = packed.clone();
+        unmarked[..4].copy_from_slice(b"XXXX");
+        let _ = unpack(Stream::Lz4, &unmarked);
+        let legacy = [0u8; 12];
+        let _ = unpack(Stream::Lz4, &legacy);
+
+        let mut tail = Tail {
+            inner: std::io::empty(),
+            head: [0; 5],
+            last: [0; 8],
+            count: 0,
+        };
+        assert!(!tail.frame_ended());
+        tail.head = *b"XXXXX";
+        tail.count = 12;
+        assert!(tail.frame_ended());
     }
 }

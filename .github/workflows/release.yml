@@ -1,115 +1,48 @@
 name: Release
 
-# A tag v* builds BoxIt for Windows x64, Windows ARM64, macOS (Intel and
-# Apple Silicon) and Linux (x64 and ARM64). Windows x64 is built here, with
-# a profile from the benchmark corpus, the NSIS installer and the portable
-# zip. The other machines are built by the desktop workflow: dmg, deb,
-# AppImage and an ARM64 installer.
-#
-# The portable copy is packed as a zip and is not an updater target: it has
-# no installer to replace itself with.
+# Only this candidate can enter the release pipeline. No build job can
+# publish; all six artifacts must be present before creating even a draft.
 on:
   push:
     tags:
-      - "v*"
+      - "v0.0.4"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Uploads need a release to exist. Creating it here, before the builds,
-  # keeps v0.0.2 untouched and gives this tag its own page.
-  open:
-    name: Open the release
+  preflight:
+    name: Check the tagged candidate
+    if: github.event.created && !github.event.deleted
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
-      - name: Open the GitHub release
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Verify the approved commit and tag
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            exit 0
-          fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "BoxIt ${version}" --notes "$(cat <<EOF
-          ## English
-
-          While an archive is packed or unpacked, BoxIt shows the current file, the time so far and an estimate of what is left. Explorer opens that same window. Its menu can open the full dialog, or pack the selection straight into ZIP or 7z. Where a format can use several cores, the dialog lets you choose how many.
-
-          Windows, x64:
-
-          - \`BoxIt_${version}_x64-setup.exe\` — installer for the current user
-          - \`BoxIt_${version}_x64-portable.zip\` — portable copy
-
-          Windows, ARM64:
-
-          - \`BoxIt_${version}_arm64-setup.exe\` — installer for the current user
-
-          macOS:
-
-          - \`BoxIt_${version}_aarch64.dmg\` — Apple Silicon
-          - \`BoxIt_${version}_x64.dmg\` — Intel
-
-          Linux, x64:
-
-          - \`BoxIt_${version}_amd64.deb\`
-          - \`BoxIt_${version}_amd64.AppImage\`
-
-          Linux, ARM64:
-
-          - \`BoxIt_${version}_arm64.deb\`
-          - \`BoxIt_${version}_aarch64.AppImage\`
-
-          \`BoxIt_${version}_aarch64.app.tar.gz\` and \`BoxIt_${version}_x64.app.tar.gz\` are what the installed Mac copy downloads. They are not disk images.
-
-          The macOS disk images are signed locally, without an Apple certificate. The Windows files are not code-signed, so SmartScreen warns on the first launch.
-
-          ## Русский
-
-          Пока архив создаётся или распаковывается, BoxIt показывает текущий файл, прошедшее время и оценку оставшегося. Проводник открывает то же окно. Его меню может открыть полный диалог или сразу сжать выделение в ZIP или 7z. Если формат умеет несколько ядер, в диалоге можно выбрать, сколько их занять.
-
-          Windows, x64:
-
-          - \`BoxIt_${version}_x64-setup.exe\` — установщик для текущего пользователя
-          - \`BoxIt_${version}_x64-portable.zip\` — портативная копия
-
-          Windows, ARM64:
-
-          - \`BoxIt_${version}_arm64-setup.exe\` — установщик для текущего пользователя
-
-          macOS:
-
-          - \`BoxIt_${version}_aarch64.dmg\` — Apple Silicon
-          - \`BoxIt_${version}_x64.dmg\` — Intel
-
-          Linux, x64:
-
-          - \`BoxIt_${version}_amd64.deb\`
-          - \`BoxIt_${version}_amd64.AppImage\`
-
-          Linux, ARM64:
-
-          - \`BoxIt_${version}_arm64.deb\`
-          - \`BoxIt_${version}_aarch64.AppImage\`
-
-          \`BoxIt_${version}_aarch64.app.tar.gz\` и \`BoxIt_${version}_x64.app.tar.gz\` скачивает уже установленная копия на Mac. Это не образы диска.
-
-          Образы macOS подписаны локально, без сертификата Apple. Файлы Windows не подписаны сертификатом подписи кода, поэтому SmartScreen предупредит при первом запуске.
-          EOF
-          )"
+        run: node scripts/check-preflight.mjs "$GITHUB_SHA" "$GITHUB_REF_NAME"
 
   desktop:
-    needs: open
+    needs: preflight
     uses: ./.github/workflows/platforms.yml
     secrets: inherit
 
   windows:
-    needs: open
+    needs: preflight
     name: Windows x64
     runs-on: windows-latest
     defaults:
@@ -173,115 +106,78 @@ jobs:
           $version = (Get-Content package.json | ConvertFrom-Json).version
           Compress-Archive -Path portable/BoxIt -DestinationPath "BoxIt_${version}_x64-portable.zip"
 
-      - name: Gather the files of the release
-        run: |
-          New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          Get-ChildItem -Recurse -File -Path target, src-tauri/target -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\bundle\\' -and $_.Extension -eq '.exe' } |
-            Copy-Item -Destination release-out
-          Copy-Item BoxIt_*_x64-portable.zip release-out
+      - name: Stage the installer and portable copy
+        run: node scripts/stage-release.mjs collect windows-x86_64
 
-      # The signature stays off the release page. The manifest job reads it.
       - uses: actions/upload-artifact@v7
         with:
-          name: updater-sig-windows-x86_64
-          path: target/release/bundle/nsis/*.sig
+          name: boxit-windows-x86_64
+          path: release-out/
           if-no-files-found: error
 
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $files = @(Get-ChildItem release-out -File | Select-Object -ExpandProperty FullName)
-          if ($files.Count -eq 0) {
-            throw "no installers to publish"
-          }
-          gh release upload $env:GITHUB_REF_NAME @files --clobber
-          if ($LASTEXITCODE -ne 0) {
-            throw "Could not upload the installers"
-          }
-
-  # Installed copies read latest.json. The signature is inside that file, so
-  # the .sig files themselves are not published.
-  manifest:
-    name: Update manifest
-    needs: [windows, desktop]
-    if: always() && needs.windows.result == 'success'
+  publish:
+    name: Validate and publish the release
+    needs: [preflight, windows, desktop]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - uses: actions/download-artifact@v7
         with:
-          pattern: updater-sig-*
-          path: sigs
+          pattern: boxit-*
+          path: staged
 
-      - name: Publish the update manifest
+      - name: Check all six platforms and prepare latest.json
+        run: node scripts/stage-release.mjs prepare
+
+      - name: Create a draft, verify the uploaded files and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          node --input-type=module <<'EOF'
-          import { readdirSync, readFileSync, existsSync, writeFileSync, statSync } from "node:fs";
-          import { basename, join } from "node:path";
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          check_tag() {
+            local sha
+            sha=$(gh api "$repo/commits?sha=$GITHUB_REF&per_page=1" --jq '.[0].sha')
+            [[ "$sha" == "$GITHUB_SHA" ]] || { echo "Tag no longer points to $GITHUB_SHA"; exit 1; }
+          }
 
-          const tag = process.env.GITHUB_REF_NAME;
-          const version = tag.replace(/^v/, "");
-          const repo = process.env.GITHUB_REPOSITORY;
-          const groups = {
-            "updater-sig-windows-x86_64": [
-              { suffix: ".exe.sig", keys: ["windows-x86_64", "windows-x86_64-nsis"], file: `BoxIt_${version}_x64-setup.exe` },
-            ],
-            "updater-sig-windows-aarch64": [
-              { suffix: ".exe.sig", keys: ["windows-aarch64", "windows-aarch64-nsis"], file: `BoxIt_${version}_arm64-setup.exe` },
-            ],
-            "updater-sig-darwin-aarch64": [
-              { suffix: ".tar.gz.sig", keys: ["darwin-aarch64", "darwin-aarch64-app"], file: `BoxIt_${version}_aarch64.app.tar.gz` },
-            ],
-            "updater-sig-darwin-x86_64": [
-              { suffix: ".tar.gz.sig", keys: ["darwin-x86_64", "darwin-x86_64-app"], file: `BoxIt_${version}_x64.app.tar.gz` },
-            ],
-            "updater-sig-linux-x86_64": [
-              { suffix: ".deb.sig", keys: ["linux-x86_64-deb"] },
-              { suffix: ".AppImage.sig", keys: ["linux-x86_64-appimage"] },
-            ],
-            "updater-sig-linux-aarch64": [
-              { suffix: ".deb.sig", keys: ["linux-aarch64-deb"] },
-              { suffix: ".AppImage.sig", keys: ["linux-aarch64-appimage"] },
-            ],
-          };
-          function signaturesIn(dir) {
-            const found = [];
-            for (const name of readdirSync(dir)) {
-              const full = join(dir, name);
-              if (statSync(full).isDirectory()) found.push(...signaturesIn(full));
-              else if (name.endsWith(".sig")) found.push(full);
-            }
-            return found;
-          }
-          const platforms = {};
-          for (const [folder, specs] of Object.entries(groups)) {
-            const dir = join("sigs", folder);
-            if (!existsSync(dir)) continue;
-            const paths = signaturesIn(dir);
-            for (const spec of specs) {
-              const sigPath = paths.find((full) => basename(full).endsWith(spec.suffix));
-              if (!sigPath) continue;
-              const file = spec.file ?? basename(sigPath).slice(0, -".sig".length);
-              const entry = {
-                signature: readFileSync(sigPath, "utf8").trim(),
-                url: `https://github.com/${repo}/releases/download/${tag}/${file}`,
-              };
-              for (const key of spec.keys) platforms[key] = entry;
-            }
-          }
-          if (!platforms["windows-x86_64"]) {
-            console.error("The Windows x64 signature is missing");
-            process.exit(1);
-          }
-          const manifest = {
-            version,
-            notes: `https://github.com/${repo}/releases/tag/${tag}`,
-            pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
-            platforms,
-          };
-          writeFileSync("latest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ## English
+
+          BoxIt 0.0.4 introduces the experimental `.boxit` archive format in the app and CLI.
+          Only versions of BoxIt that support this format can open these archives. ZIP remains the default.
+
+          - Windows: choose the x64 or ARM64 installer, or the portable ZIP for x64.
+          - macOS: choose the `.dmg` for Apple Silicon (aarch64) or Intel (x64). The `.app.tar.gz` archives are for automatic updates.
+          - Linux: choose a `.deb` or AppImage for x64 or ARM64.
+
+          ## Русский
+
+          В BoxIt 0.0.4 в приложении и командной строке появился экспериментальный формат архивов `.boxit`.
+          Открыть такой архив можно только в версиях BoxIt с поддержкой этого формата. По умолчанию используется ZIP.
+
+          - Windows: выберите установщик для x64 или ARM64 либо портативную ZIP-версию для x64.
+          - macOS: выберите образ `.dmg` для Apple Silicon (aarch64) или Intel (x64). Архивы `.app.tar.gz` нужны для автоматического обновления.
+          - Linux: выберите пакет `.deb` или AppImage для x64 или ARM64.
           EOF
-          gh release upload "$GITHUB_REF_NAME" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+
+          existing=$(gh api --paginate "$repo/releases" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$existing"; then
+            echo "A release or draft already exists for $GITHUB_REF_NAME"
+            exit 1
+          fi
+          check_tag
+          gh release create "$GITHUB_REF_NAME" release-out/* --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --target "$GITHUB_SHA" --title "BoxIt ${GITHUB_REF_NAME#v}" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+          id=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          gh api "$repo/releases/$id" | node scripts/stage-release.mjs verify-draft
+          check_tag
+          gh api --method PATCH "$repo/releases/$id" -F draft=false -f make_latest=true --silent

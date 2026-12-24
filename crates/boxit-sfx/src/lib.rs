@@ -139,6 +139,59 @@ mod tests {
             invocation([OsString::from("file")]).unwrap_err().code,
             "sfxUsage"
         );
+        assert_eq!(
+            invocation([OsString::from("-h")]).unwrap_err().code,
+            "sfxUsage"
+        );
+        assert_eq!(
+            invocation([OsString::from("-p")]).unwrap_err().code,
+            "sfxUsage"
+        );
+        assert_eq!(
+            invocation([OsString::from("-p"), OsString::from("")])
+                .unwrap_err()
+                .code,
+            "passwordRequired"
+        );
+        assert_eq!(
+            invocation([OsString::from("-z")]).unwrap_err().code,
+            "sfxUsage"
+        );
+        assert_eq!(
+            invocation([OsString::from("--output"), OsString::from("out")])
+                .unwrap()
+                .output
+                .unwrap(),
+            PathBuf::from("out")
+        );
+        assert_eq!(
+            invocation([OsString::from("--password"), OsString::from("x")])
+                .unwrap()
+                .password
+                .unwrap()
+                .expose(),
+            "x"
+        );
+        assert_eq!(
+            invocation([OsString::from("-?")]).unwrap_err().code,
+            "sfxUsage"
+        );
+        assert_eq!(
+            invocation([OsString::from("--help")]).unwrap_err().code,
+            "sfxUsage"
+        );
+        assert_eq!(
+            invocation([OsString::from("-xyz")]).unwrap_err().code,
+            "sfxUsage"
+        );
+        assert_eq!(
+            invocation([OsString::from("-Psecret")])
+                .unwrap()
+                .password
+                .unwrap()
+                .expose(),
+            "secret"
+        );
     }
 
     /// A program of `end` bytes, so an archive glued after it starts there.
@@ -178,6 +231,12 @@ mod tests {
         unpack(&setup, &out, None, true, &OpContext::silent()).unwrap();
         assert_eq!(
             fs::read(out.join("docs").join("note.txt")).unwrap(),
+            b"hello"
+        );
+        let ask = root.path().join("ask");
+        unpack(&setup, &ask, None, false, &OpContext::silent()).unwrap();
+        assert_eq!(
+            fs::read(ask.join("docs").join("note.txt")).unwrap(),
             b"hello"
         );
     }

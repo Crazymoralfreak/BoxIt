@@ -349,4 +349,45 @@ mod tests {
         assert!(message.contains("C:\\x"), "{message}");
         assert!(message.contains("os error 5"), "{message}");
     }
+
+    #[test]
+    fn a_missing_key_is_shown_as_itself() {
+        let missing = format!("cli.{}", "noSuchPhrase");
+        assert_eq!(text("en", &missing, &[("x", "1")]), missing);
+        assert_eq!(fill("a {name} b", &[("name", "ok")]), "a ok b");
+        assert_eq!(placeholders("no braces"), BTreeSet::new());
+        assert_eq!(placeholders("{unterminated"), BTreeSet::new());
+        assert_eq!(placeholders("{bad-name}"), BTreeSet::new());
+    }
+
+    #[test]
+    fn numbers_and_missing_folders_are_not_strings_or_sources() {
+        let mut leaves = BTreeMap::new();
+        leaf_strings(
+            &serde_json::json!({"n": 1, "ok": "yes", "nested": {"flag": true}}),
+            "",
+            &mut leaves,
+        );
+        assert_eq!(leaves.get("ok").map(String::as_str), Some("yes"));
+        assert!(!leaves.contains_key("n"));
+        let mut files = Vec::new();
+        rust_sources(Path::new("this-folder-is-not-here"), &mut files);
+        assert_eq!(files.len(), 0);
+        let file = std::env::temp_dir().join(format!("boxit-not-a-dir-{}", std::process::id()));
+        fs::write(&file, b"x").unwrap();
+        rust_sources(&file, &mut files);
+        let _ = fs::remove_file(&file);
+        assert_eq!(files.len(), 0);
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("target")).unwrap();
+        fs::create_dir(root.path().join("node_modules")).unwrap();
+        fs::create_dir(root.path().join("gen")).unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src").join("lib.rs"), b"fn x() {}").unwrap();
+        fs::write(root.path().join("readme.txt"), b"no").unwrap();
+        rust_sources(root.path(), &mut files);
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("lib.rs"));
+    }
 }

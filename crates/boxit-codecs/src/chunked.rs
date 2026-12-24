@@ -266,3 +266,54 @@ impl<W: Write> Write for Chunked<W> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn a_stopped_pool_and_an_empty_collect_are_errors_or_nothing() {
+        let mut gzip = Chunked::new(Vec::new(), Packer::Gzip(9), 1).unwrap();
+        gzip.flush().unwrap();
+        let out = gzip.finish().unwrap();
+        assert_eq!(out[8], 2);
+        let out = Chunked::new(Vec::new(), Packer::Gzip(1), 1)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(out[8], 4);
+        let out = Chunked::new(Vec::new(), Packer::Gzip(6), 1)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert_eq!(out[8], 0);
+        assert_ne!(
+            Chunked::new(Vec::new(), Packer::Bzip2(1), 1)
+                .unwrap()
+                .finish()
+                .unwrap()
+                .len(),
+            0
+        );
+        drop(Chunked::new(Vec::new(), Packer::Bzip2(1), 1).unwrap());
+
+        let packed = Packer::Gzip(1).pack(&[0xA5; 8_000]).unwrap();
+        assert_ne!(packed.len(), 0);
+        assert_ne!(Packer::Bzip2(1).pack(b"abc").unwrap().len(), 0);
+
+        let mut idle = Chunked::new(Vec::new(), Packer::Gzip(1), 1).unwrap();
+        idle.collect().unwrap();
+
+        let mut broken = Chunked::new(Vec::new(), Packer::Gzip(1), 1).unwrap();
+        broken.pool.jobs = None;
+        assert!(broken.write_all(&vec![2u8; GZIP_CHUNK]).is_err());
+        let mut stalled = Chunked::new(Vec::new(), Packer::Gzip(1), 1).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        stalled.pending.push_back(rx);
+        assert!(stalled.collect().is_err());
+    }
+}

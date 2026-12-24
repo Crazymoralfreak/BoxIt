@@ -109,4 +109,52 @@ mod tests {
         fs::write(&path, "\u{feff}{\"name\":\"a\",\"count\":1}").unwrap();
         assert_eq!(load::<Sample>(&path).count, 1);
     }
+
+    #[test]
+    fn a_save_that_cannot_replace_the_file_is_named() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("taken");
+        fs::create_dir(&path).unwrap();
+        let error = save(
+            &path,
+            &Sample {
+                name: String::from("a"),
+                count: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(error.params.contains_key("path"), "{error}");
+        assert!(!beside(&path, ".new").exists());
+    }
+
+    struct Broken;
+    impl Serialize for Broken {
+        fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot encode"))
+        }
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_encoded_is_not_saved() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("broken.json");
+        assert_eq!(save(&path, &Broken).unwrap_err().code, "internal");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_path_without_a_folder_is_saved_as_it_is() {
+        let root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+        let _ = save(
+            root,
+            &Sample {
+                name: String::from("a"),
+                count: 1,
+            },
+        );
+    }
 }

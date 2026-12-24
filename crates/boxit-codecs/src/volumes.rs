@@ -141,4 +141,22 @@ mod tests {
         let error = of(&at("backup.7z.002")).unwrap_err();
         assert_eq!(error.params["name"], "backup.7z.001");
     }
+
+    #[test]
+    fn a_volume_name_that_is_not_text_is_ignored() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder
+                .path()
+                .join(std::ffi::OsString::from_vec(vec![0xff, 0xfe]));
+            assert_eq!(of(&path).unwrap(), None);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(of(Path::new("plain.7z")).unwrap(), None);
+        }
+        assert_eq!(of(Path::new("")).unwrap(), None);
+    }
 }

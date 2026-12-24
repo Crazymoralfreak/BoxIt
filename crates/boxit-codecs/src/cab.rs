@@ -528,6 +528,7 @@ impl ArchiveReader for CabReader {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use boxit_core::ArchiveReader;
     use flate2::{Compress, Compression, FlushCompress, Status};
 
     use super::*;
@@ -705,6 +706,17 @@ pub(crate) mod tests {
                     ],
                     reserve,
                 );
+                let mut empty = CabReader::new(
+                    Source::memory("a.cab", bytes.clone()),
+                    OpenOptions::default(),
+                );
+                empty
+                    .extract(
+                        &Selection::indexes(Vec::new()),
+                        &Collector::default(),
+                        &OpContext::silent(),
+                    )
+                    .unwrap();
                 let got = read(bytes).unwrap();
                 let summary: Vec<_> = got
                     .iter()
@@ -886,5 +898,123 @@ pub(crate) mod tests {
         let mut window = cabinet(&[group(LZX_16)], [0; 3]);
         window[HEADER + 7] = 30;
         assert_eq!(code(window), "damaged");
+    }
+
+    #[test]
+    fn edge_dates_names_and_empty_blocks_are_refused() {
+        assert_eq!(dos_time(0, 0), None);
+        assert!(dos_time(DATE, TIME).is_some());
+        let mut long = vec![b'a'; MAX_NAME as usize];
+        long.push(0);
+        let error = text(&mut io::Cursor::new(long)).unwrap_err();
+        assert_eq!(error.code, "damaged");
+        let error = text(&mut io::Cursor::new(b"no-zero")).unwrap_err();
+        assert_eq!(error.code, "truncated");
+
+        let mut bytes = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        // A continued block (uncompressed size 0) is unsupported.
+        let data_at = le32(&bytes, HEADER).unwrap() as usize;
+        bytes[data_at + 6..data_at + 8].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(read(bytes.clone()).unwrap_err().code, "unsupportedArchive");
+        // A stored block whose sizes disagree.
+        let mut mismatch = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        let data_at = le32(&mismatch, HEADER).unwrap() as usize;
+        mismatch[data_at..data_at + 4].fill(0);
+        mismatch[data_at + 4..data_at + 6].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(read(mismatch).unwrap_err().code, "damagedEntry");
+        // MSZIP that unpacks fewer bytes than the block says.
+        let mut short = cabinet(
+            &[Group {
+                kind: MSZIP,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        let data_at = le32(&short, HEADER).unwrap() as usize;
+        short[data_at..data_at + 4].fill(0);
+        short[data_at + 6..data_at + 8].copy_from_slice(&80u16.to_le_bytes());
+        assert_eq!(read(short).unwrap_err().code, "damagedEntry");
+        // Capabilities of a cabinet reader.
+        let reader = CabReader::new(Source::memory("a.cab", vec![]), OpenOptions::default());
+        let caps = reader.capabilities();
+        assert!(caps.solid && caps.has_index && !caps.parallel && !caps.random_access);
+
+        let large = sample(100_000, 11);
+        let mut bytes = cabinet(
+            &[Group {
+                kind: MSZIP,
+                files: vec![item(b"large.bin", 0, &large)],
+            }],
+            [0; 3],
+        );
+        let first = le32(&bytes, HEADER).unwrap() as usize;
+        // The second block of MSZIP takes the first as its dictionary.
+        let packed = u16::from_le_bytes([bytes[first + 4], bytes[first + 5]]) as usize;
+        let second = first + BLOCK_HEADER + packed;
+        if second + BLOCK_HEADER + 2 < bytes.len() {
+            bytes[second + BLOCK_HEADER] = b'C';
+            bytes[second + BLOCK_HEADER + 1] = b'K';
+            bytes[second + BLOCK_HEADER + 2] ^= 0xff;
+            let _ = read(bytes);
+        }
+    }
+
+    #[test]
+    fn a_block_or_a_file_past_the_folder_is_refused() {
+        let mut huge = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        let data_at = le32(&huge, HEADER).unwrap() as usize;
+        huge[data_at + 4..data_at + 6].copy_from_slice(&40_000u16.to_le_bytes());
+        huge[data_at + 6..data_at + 8].copy_from_slice(&40_000u16.to_le_bytes());
+        assert_eq!(read(huge).unwrap_err().code, "damagedEntry");
+
+        let mut far = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd"), item(b"b.bin", 0, b"efgh")],
+            }],
+            [0; 3],
+        );
+        let files_at = le32(&far, 16).unwrap() as usize;
+        let second = files_at + FILE_HEADER + b"a.bin\0".len();
+        far[second + 4..second + 8].copy_from_slice(&100_000u32.to_le_bytes());
+        assert_eq!(read(far).unwrap_err().code, "damagedEntry");
+
+        let mut linked = cabinet(
+            &[Group {
+                kind: STORED,
+                files: vec![item(b"a.bin", 0, b"abcd")],
+            }],
+            [0; 3],
+        );
+        linked[30] = (FLAG_PREVIOUS | FLAG_NEXT) as u8;
+        let names = b"prev.cab\0disk1\0next.cab\0disk2\0";
+        linked.splice(HEADER..HEADER, names.iter().copied());
+        let shift = names.len() as u32;
+        let files_at = le32(&linked, 16).unwrap() + shift;
+        linked[16..20].copy_from_slice(&files_at.to_le_bytes());
+        let folder_at = HEADER + names.len();
+        let start = le32(&linked, folder_at).unwrap() + shift;
+        linked[folder_at..folder_at + 4].copy_from_slice(&start.to_le_bytes());
+        let size = linked.len() as u32;
+        linked[8..12].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(read(linked).unwrap()[0].1, b"abcd");
     }
 }

@@ -162,6 +162,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_keys_and_unknown_icons_are_normalized() {
+        let mut settings = Settings {
+            recent: vec![
+                String::new(),
+                String::from("a.zip"),
+                String::from("a.zip"),
+                String::from("b.7z"),
+            ],
+            ..Settings::default()
+        };
+        settings.keys.view = String::new();
+        settings.keys.edit = String::from("   ");
+        settings.keys.copy.clear();
+        settings.keys.extract = String::new();
+        settings
+            .icons
+            .insert(String::from("zip"), String::from("box"));
+        settings
+            .icons
+            .insert(String::from("nope"), String::from("box"));
+        settings
+            .icons
+            .insert(String::from("7z"), String::from("not-an-icon"));
+        let normalized = settings.normalized();
+        assert_eq!(normalized.recent, ["a.zip", "b.7z"]);
+        assert_eq!(normalized.keys.view, Keys::default().view);
+        assert_eq!(normalized.keys.edit, Keys::default().edit);
+        assert_eq!(normalized.keys.copy, Keys::default().copy);
+        assert_eq!(normalized.keys.extract, Keys::default().extract);
+        assert_eq!(normalized.icons.get("zip").map(String::as_str), Some("box"));
+        assert!(!normalized.icons.contains_key("nope"));
+        assert!(!normalized.icons.contains_key("7z"));
+    }
+
+    #[test]
     fn an_unknown_language_follows_the_system() {
         let settings = Settings {
             language: String::from("xx"),

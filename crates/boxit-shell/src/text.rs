@@ -99,7 +99,7 @@ const EXTENSIONS: &[&str] = &[
     "zip", "zipx", "jar", "war", "ear", "apk", "ipa", "xpi", "epub", "7z", "tar", "gtar", "ustar",
     "tgz", "taz", "tbz2", "tbz", "tb2", "txz", "tzst", "tlz4", "gz", "gzip", "bz2", "bzip2", "xz",
     "zst", "zstd", "lz4", "rar", "cab", "iso", "ar", "a", "deb", "lib", "cpio", "lha", "lzh",
-    "wim", "swm", "esd",
+    "wim", "swm", "esd", "boxit",
 ];
 
 /// Whether the file name is one of the archive types BoxIt opens.
@@ -180,6 +180,7 @@ mod tests {
         ];
         assert_eq!(actions_for(&[]), expected);
         assert_eq!(actions_for(&["a.RAR".into()]), expected);
+        assert_eq!(actions_for(&["проект.BOXIT".into()]), expected);
         assert_eq!(
             actions_for(&["a.zip".into(), "notes.tar.gz".into()]),
             expected
@@ -197,5 +198,39 @@ mod tests {
         assert_eq!(actions_for(&["notes.txt".into()]), expected);
         assert_eq!(actions_for(&[".".into()]), expected);
         assert_eq!(actions_for(&["a.7z".into(), "notes.txt".into()]), expected);
+    }
+
+    #[test]
+    fn every_bundled_language_has_the_shell_titles() {
+        for language in [
+            "ru", "de", "es", "fr", "pt", "pl", "tr", "zh", "ja", "ko", "en", "xx",
+        ] {
+            for action in [
+                Action::Open,
+                Action::ExtractTo,
+                Action::ExtractHere,
+                Action::AddDialog,
+                Action::AddZip,
+                Action::Add7z,
+                Action::Email,
+            ] {
+                let title = action.title(language);
+                assert!(!title.trim().is_empty(), "{language}/{action:?}");
+                assert_ne!(title, action.key());
+            }
+            let open = Action::Open.title(language);
+            let expected = if language == "xx" {
+                Action::Open.title("en")
+            } else {
+                serde_json::from_str::<serde_json::Value>(dictionary(language)).unwrap()["shell"]
+                    ["open"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(open, expected, "{language}");
+        }
+        assert!(!is_archive(Path::new("notes.txt")));
+        assert!(is_archive(Path::new("архив.boxit")));
     }
 }

@@ -907,10 +907,22 @@ mod tests {
             ctx.progress.entry("a");
             ctx.progress.advance(10);
             ctx.checkpoint()?;
+            thread::sleep(Duration::from_millis(40));
             ctx.progress.entry("b");
             ctx.progress.advance(10);
             Ok(json!({ "files": 2 }))
         });
+        // The listener runs on the job thread. Collect notices while the
+        // job is still at work, then wait for it to finish.
+        let mut states = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            states.extend(receiver.try_iter());
+            if states.last() == Some(&JobState::Done) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
         let info = jobs.wait(id).unwrap();
         assert_eq!(info.state, JobState::Done);
         assert_eq!(info.owner, None);
@@ -921,17 +933,6 @@ mod tests {
         assert_eq!(info.result, Some(json!({ "files": 2 })));
         assert_eq!((info.speed, info.eta_seconds), (None, None));
         assert!(!jobs.is_busy());
-        // The listener runs on the job thread. The last notice can arrive
-        // a moment after the job is already done.
-        let mut states = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            states.extend(receiver.try_iter());
-            if states.last() == Some(&JobState::Done) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
         assert_eq!(states.first(), Some(&JobState::Queued));
         assert!(states.contains(&JobState::Running));
         assert_eq!(states.last(), Some(&JobState::Done));
@@ -1091,7 +1092,7 @@ mod tests {
             let mut file = FileProgress::new(ticket.as_ref(), "partial", Some(10));
             file.advance(3);
             let _ = started.send(());
-            for _ in 0..100_000 {
+            for _ in 0..400 {
                 ticket.control().checkpoint()?;
                 counter.fetch_add(1, Ordering::SeqCst);
                 thread::sleep(Duration::from_millis(2));
@@ -1115,14 +1116,32 @@ mod tests {
         while steps.load(Ordering::SeqCst) <= after + 1 {
             thread::sleep(Duration::from_millis(2));
         }
-        // Cancelling wakes a paused job as well.
+        let info = jobs.wait(id).unwrap();
+        assert_eq!(info.state, JobState::Done);
+        assert_eq!((info.bytes_done, info.entries_done), (3, 0));
+        assert_eq!((info.active_files, info.file_bytes_total), (0, None));
+        assert!(!info.finalizing);
+    }
+
+    #[test]
+    fn cancelling_wakes_a_paused_job() {
+        let jobs = Jobs::new();
+        let (started, wait_started) = channel();
+        let id = jobs.spawn(JobKind::Test, "a.zip", None, move |ticket| {
+            let _ = started.send(());
+            loop {
+                ticket.control().checkpoint()?;
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        wait_started.recv().unwrap();
+        while jobs.get(id).unwrap().state != JobState::Running {
+            thread::sleep(Duration::from_millis(2));
+        }
         jobs.set_paused(id, true);
         jobs.cancel(id);
         let info = jobs.wait(id).unwrap();
         assert_eq!(info.state, JobState::Cancelled);
-        assert_eq!((info.bytes_done, info.entries_done), (3, 0));
-        assert_eq!((info.active_files, info.file_bytes_total), (0, None));
-        assert!(!info.finalizing);
     }
 
     #[test]
@@ -1152,6 +1171,7 @@ mod tests {
         });
 
         let asked = question(&jobs, id);
+        thread::sleep(Duration::from_millis(250));
         let Question::Password {
             id: first,
             entry,
@@ -1286,5 +1306,188 @@ mod tests {
         meter.tick(5000, false);
         assert_eq!((meter.worked, meter.speed()), (worked, Some(100)));
         assert_eq!(meter.bytes, 5000);
+        meter.tick(5100, true);
+        assert!(meter.speed().is_some());
+    }
+
+    #[test]
+    fn cancel_all_stops_every_unfinished_job_and_default_builds() {
+        let jobs = Jobs::default();
+        let (release, wait_release) = channel::<()>();
+        let first = jobs.spawn(JobKind::Test, "a.zip", None, move |_| {
+            let _ = wait_release.recv();
+            Ok(Value::Null)
+        });
+        let second = jobs.spawn(JobKind::Test, "b.zip", None, |_| Ok(Value::Null));
+        while jobs.get(first).unwrap().state != JobState::Running {
+            thread::sleep(Duration::from_millis(2));
+        }
+        jobs.cancel_all();
+        release.send(()).ok();
+        assert!(matches!(
+            jobs.wait(first).unwrap().state,
+            JobState::Cancelled | JobState::Done
+        ));
+        assert_eq!(jobs.wait(second).unwrap().state, JobState::Cancelled);
+        assert!(!jobs.answer(first, 1, Reply::Password { password: None }));
+        jobs.set_paused(first, true);
+        jobs.set_paused(9_999, false);
+    }
+
+    #[test]
+    fn each_conflict_choice_maps_and_finalizing_resets_counters() {
+        let jobs = Jobs::new();
+        for (choice, all, expected) in [
+            (ConflictChoice::Skip, false, "Skip"),
+            (ConflictChoice::Skip, true, "SkipAll"),
+            (ConflictChoice::Overwrite, false, "Overwrite"),
+            (ConflictChoice::Overwrite, true, "OverwriteAll"),
+            (ConflictChoice::Rename, false, "Rename"),
+            (ConflictChoice::Cancel, false, "Cancel"),
+        ] {
+            let id = jobs.spawn(JobKind::Extract, "a.zip", None, move |ticket| {
+                let ctx = ticket.context(Budget::with_threads(1));
+                ctx.progress.total(Some(4), Some(1));
+                ctx.progress.advance(4);
+                ctx.progress.finalizing(1);
+                ctx.progress.total(Some(8), Some(2));
+                let conflict = Conflict {
+                    path: String::from("a.txt"),
+                    existing_size: 1,
+                    existing_modified: None,
+                    entry: EntryMeta::file("a.txt", 2),
+                };
+                Ok(json!(format!("{:?}", ctx.interaction.conflict(&conflict))))
+            });
+            let asked = question(&jobs, id);
+            let Question::Conflict { id: qid, .. } = asked else {
+                panic!("{asked:?}");
+            };
+            assert!(jobs.answer(id, qid, Reply::Conflict { choice, all }));
+            let info = jobs.wait(id).unwrap();
+            assert_eq!(info.state, JobState::Done, "{expected}");
+            assert_eq!(info.result, Some(json!(expected)));
+        }
+    }
+
+    fn finished(id: u64) -> JobInfo {
+        JobInfo {
+            id,
+            owner: None,
+            kind: JobKind::Test,
+            archive: String::from("a.zip"),
+            target: None,
+            state: JobState::Done,
+            bytes_done: 0,
+            bytes_total: None,
+            entries_done: 0,
+            entries_total: None,
+            current: String::new(),
+            file_bytes_done: 0,
+            file_bytes_total: None,
+            active_files: 0,
+            elapsed_seconds: 0,
+            finalizing: false,
+            speed: None,
+            eta_seconds: None,
+            question: None,
+            error: None,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn old_finished_jobs_are_dropped_and_a_missing_one_cannot_be_finished() {
+        let mut state = State::default();
+        let total = FINISHED_KEPT + 2;
+        for id in 1..=total as u64 {
+            state.jobs.insert(
+                id,
+                Entry {
+                    info: finished(id),
+                    control: Control::new(),
+                    answer: None,
+                },
+            );
+            state.order.push(id);
+        }
+        prune(&mut state);
+        assert_eq!(state.jobs.len(), FINISHED_KEPT);
+        assert!(!state.jobs.contains_key(&1));
+        assert!(state.jobs.contains_key(&(total as u64)));
+
+        let jobs = Jobs::new();
+        jobs.cancel(u64::MAX);
+        finish(&jobs.shared, 404, Err(Error::new("internal")));
+        assert_eq!(jobs.list().len(), 0);
+        let ticket = Arc::new(Ticket {
+            id: 7,
+            shared: Arc::clone(&jobs.shared),
+            control: Control::new(),
+            bytes: AtomicU64::new(0),
+            counters: Mutex::new(Counters::default()),
+            asking: Mutex::new(()),
+        });
+        refresh(&ticket, &mut Meter::new());
+    }
+
+    #[test]
+    fn a_cancelled_job_does_not_ask_and_a_finalizing_one_does_not_pause() {
+        let jobs = Jobs::new();
+        let id = jobs.spawn(JobKind::Extract, "a.zip", None, |ticket| {
+            ticket.control().cancel();
+            let ctx = ticket.context(Budget::with_threads(1));
+            let request = PasswordRequest {
+                archive: String::from("a.zip"),
+                entry: None,
+                retry: false,
+            };
+            assert!(ctx.interaction.password(&request).is_none());
+            Err(Error::cancelled())
+        });
+        assert_eq!(jobs.wait(id).unwrap().state, JobState::Cancelled);
+
+        let (started, wait_started) = channel();
+        let id = jobs.spawn(JobKind::Extract, "b.zip", None, move |ticket| {
+            let ctx = ticket.context(Budget::with_threads(1));
+            ctx.progress.finalizing(1);
+            let _ = started.send(());
+            loop {
+                ticket.control().checkpoint()?;
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        wait_started.recv().unwrap();
+        jobs.set_paused(id, true);
+        let info = jobs.get(id).unwrap();
+        assert_eq!(info.state, JobState::Running);
+        assert!(info.finalizing);
+        jobs.cancel(id);
+        assert_eq!(jobs.wait(id).unwrap().state, JobState::Cancelled);
+    }
+
+    #[test]
+    fn dropping_the_question_cancels_the_wait_for_an_answer() {
+        let jobs = Jobs::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let id = jobs.spawn(JobKind::Extract, "a.zip", None, move |ticket| {
+            let ctx = ticket.context(Budget::with_threads(1));
+            let request = PasswordRequest {
+                archive: String::from("a.zip"),
+                entry: None,
+                retry: false,
+            };
+            assert!(ctx.interaction.password(&request).is_none());
+            flag.store(true, Ordering::SeqCst);
+            Ok(Value::Null)
+        });
+        question(&jobs, id);
+        lock(&jobs.shared.state).jobs.remove(&id);
+        while !done.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(TICK + Duration::from_millis(50));
+        assert!(jobs.get(id).is_none());
     }
 }

@@ -261,6 +261,16 @@ mod tests {
         assert_eq!(writer.into_inner().len(), 60);
     }
 
+    #[test]
+    fn a_guarded_writer_flushes_its_inner() {
+        let guard = SizeGuard::new(limits(), 100 * MIB, None);
+        let mut writer = Guarded::new(std::io::Cursor::new(Vec::new()), guard.file("a"));
+        writer.write_all(b"ok").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writer.written(), 2);
+        assert_eq!(writer.into_inner().into_inner(), b"ok");
+    }
+
     proptest! {
         #[test]
         fn what_was_let_through_is_within_every_limit(

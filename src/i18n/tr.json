@@ -3,7 +3,8 @@
     "ok": "Tamam",
     "cancel": "İptal",
     "close": "Kapat",
-    "browse": "Gözat…"
+    "browse": "Gözat…",
+    "boxitExperimental": ".boxit, sıkıştırma yöntemini otomatik seçen deneysel bir biçimdir. Arşivi yalnızca bu biçimi destekleyen BoxIt sürümleri açabilir. İş parçacığı sınırı: {count}."
   },
   "toolbar": {
     "open": "Aç",
@@ -378,6 +379,7 @@
     "unsupportedFormat": "BoxIt’in bu derlemesi {format} biçimini okumaz",
     "unsupportedArchive": "Arşiv, BoxIt’in okuyamayacağı biçimde yapılmış",
     "unsupportedMethod": "Sıkıştırma yöntemi desteklenmiyor: {method}",
+    "unsupportedOption": "{format} biçimi {option} seçeneğini desteklemiyor",
     "notEnoughMemory": "Bu arşivi ayıklamak için bellek yetmiyor",
     "cannotCreate": "{format} biçimindeki arşivler yalnızca okunabilir",
     "cannotModify": "{format} biçimindeki bir arşiv değiştirilemez",

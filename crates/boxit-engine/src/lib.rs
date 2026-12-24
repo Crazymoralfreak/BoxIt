@@ -18,6 +18,7 @@ pub mod logging;
 pub mod passwords;
 pub mod paths;
 pub mod preview;
+mod profiling;
 pub mod repair;
 pub mod sessions;
 pub mod settings;
@@ -174,5 +175,19 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let engine = Engine::open(Paths::at(folder.path())).unwrap();
         assert!(text::known_language(&engine.language()));
+    }
+
+    #[test]
+    fn identical_settings_are_not_written_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let engine = Engine::open(Paths::at(folder.path())).unwrap();
+        let saved = engine
+            .update_settings(|settings| settings.theme = Theme::Dark)
+            .unwrap();
+        assert_eq!(saved.theme, Theme::Dark);
+        let before = fs::metadata(engine.paths.settings()).unwrap().len();
+        let again = engine.set_settings(saved.clone()).unwrap();
+        assert_eq!(again, saved);
+        assert_eq!(fs::metadata(engine.paths.settings()).unwrap().len(), before);
     }
 }

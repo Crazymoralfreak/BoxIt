@@ -222,6 +222,13 @@ impl Source {
         self.size
     }
 
+    /// Reads the file through a handle, as when mapping is not possible.
+    #[cfg(test)]
+    pub(crate) fn without_mapping(mut self) -> Self {
+        self.map = None;
+        self
+    }
+
     /// The name of the archive, for messages and for telling `x.tar.gz`
     /// from `x.gz`: of the file, or of what its volumes make.
     pub fn name(&self) -> String {
@@ -521,11 +528,108 @@ mod tests {
         let source = Source::open(&path).unwrap();
         assert_eq!(source.size(), 0);
         assert_eq!(source.head(16).unwrap(), b"");
+        let mut reader = source.reader().unwrap();
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
     }
 
     #[test]
     fn a_missing_file_is_reported_as_such() {
         let error = Source::open(Path::new("no/such/file.zip")).err().unwrap();
         assert_eq!(error.code, "notFound");
+    }
+
+    #[test]
+    fn a_suffix_is_only_of_a_single_file_in_the_middle() {
+        let source = Source::memory("a.zip", b"0123456789".to_vec());
+        assert_eq!(source.suffix(0).err().unwrap().code, "internal");
+        assert_eq!(source.suffix(10).err().unwrap().code, "internal");
+        let cut = source.suffix(3).unwrap();
+        assert_eq!(cut.size(), 7);
+        assert_eq!(cut.head(8).unwrap(), b"3456789");
+        // Volumes cannot be cut again.
+        let folder = tempfile::tempdir().unwrap();
+        for (number, part) in [b"ab", b"cd"].into_iter().enumerate() {
+            let name = volumes::name("cut.zip", number as u64 + 1);
+            fs::write(folder.path().join(name), part).unwrap();
+        }
+        let volumes = Source::open(&folder.path().join("cut.zip.001")).unwrap();
+        assert_eq!(volumes.suffix(1).err().unwrap().code, "internal");
+    }
+
+    #[test]
+    fn an_unmapped_volume_is_read_through_its_handle() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("part.bin");
+        fs::write(&path, b"0123456789").unwrap();
+        let volumes = Arc::new(vec![
+            Volume {
+                path: path.clone(),
+                start: 0,
+                size: 6,
+                skip: 2,
+                map: None,
+            },
+            Volume {
+                path: path.clone(),
+                start: 6,
+                size: 4,
+                skip: 6,
+                map: None,
+            },
+        ]);
+        let mut joined = Joined {
+            volumes,
+            size: 10,
+            position: 0,
+            open: None,
+        };
+        assert_eq!(joined.read(&mut []).unwrap(), 0);
+        let mut buf = [0u8; 4];
+        assert_eq!(joined.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"2345");
+        joined.seek(SeekFrom::Start(0)).unwrap();
+        assert_eq!(joined.read(&mut buf).unwrap(), 4);
+        joined.seek(SeekFrom::End(-4)).unwrap();
+        assert_eq!(joined.read(&mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"6789");
+        joined.seek(SeekFrom::Start(100)).unwrap();
+        assert_eq!(joined.read(&mut buf).unwrap(), 0);
+        assert!(joined.seek(SeekFrom::Current(-1_000)).is_err());
+
+        let short = Arc::new(vec![Volume {
+            path: path.clone(),
+            start: 0,
+            size: 100,
+            skip: 0,
+            map: None,
+        }]);
+        let mut joined = Joined {
+            volumes: short,
+            size: 100,
+            position: 0,
+            open: None,
+        };
+        assert_eq!(joined.read(&mut [0u8; 10]).unwrap(), 10);
+        assert_eq!(
+            joined.read(&mut [0u8; 4]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let missing = Arc::new(vec![Volume {
+            path: PathBuf::from("no/such/volume.bin"),
+            start: 0,
+            size: 4,
+            skip: 0,
+            map: None,
+        }]);
+        let mut joined = Joined {
+            volumes: missing,
+            size: 4,
+            position: 0,
+            open: None,
+        };
+        assert!(joined.read(&mut buf).is_err());
+        assert_eq!(Source::memory("", b"ab".to_vec()).name(), "");
+        let source = Source::memory("mem.bin", b"abc".to_vec());
+        assert_eq!(source.reader().unwrap().read(&mut []).unwrap(), 0);
     }
 }

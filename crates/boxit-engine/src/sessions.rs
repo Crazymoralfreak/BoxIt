@@ -235,7 +235,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use boxit_core::{ArchiveFormat, CreateOptions, ExtractOptions, Level, Selection};
+    use std::sync::Arc;
+
+    use boxit_core::{ArchiveFormat, CreateOptions, ExtractOptions, Level, Progress, Selection};
     use tempfile::TempDir;
 
     use super::*;
@@ -387,6 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn default_sessions_and_encoding_are_exposed() {
+        let sessions = Sessions::default();
+        assert_eq!(sessions.get(1).err().unwrap().code, "archiveClosed");
+        let root = TempDir::new().unwrap();
+        let path = packed(
+            root.path(),
+            "plain.zip",
+            CreateOptions::new(ArchiveFormat::Zip),
+            &[("a.txt", "a")],
+        );
+        let session = open(&sessions, &path);
+        assert_eq!(session.encoding(), NameEncoding::Auto);
+        assert_eq!(session.path(), fsx::long(&path).unwrap().as_path());
+        session.remember(Password::from("later"));
+        assert_eq!(session.password(), Some(Password::from("later")));
+    }
+
+    #[test]
     fn a_password_that_worked_is_kept_for_the_archive() {
         let root = TempDir::new().unwrap();
         let locked = CreateOptions {
@@ -421,5 +441,182 @@ mod tests {
         assert!(sessions
             .open(&path, None, NameEncoding::Auto, &silent)
             .is_err());
+    }
+
+    #[test]
+    fn kept_trees_are_dropped_when_too_many_archives_are_opened() {
+        let root = TempDir::new().unwrap();
+        let sessions = Sessions::new();
+        let mut paths = Vec::new();
+        for index in 0..6 {
+            paths.push(packed(
+                root.path(),
+                &format!("n{index}.zip"),
+                CreateOptions::new(ArchiveFormat::Zip),
+                &[("a.txt", "a")],
+            ));
+        }
+        let first = open(&sessions, &paths[0]);
+        for path in &paths[1..] {
+            let session = open(&sessions, path);
+            sessions.close(session.id);
+        }
+        sessions.close(first.id);
+        let again = open(&sessions, &paths[0]);
+        assert_eq!(again.index.info().files, 1);
+    }
+
+    #[test]
+    fn a_split_archive_is_stamped_by_all_of_its_volumes() {
+        let root = TempDir::new().unwrap();
+        let folder = root.path().join("work");
+        plant(&folder, &[("big.txt", &"x".repeat(80_000))]);
+        let destination = root.path().join("cut.zip");
+        crate::create::create(
+            &crate::create::CreateRequest {
+                sources: vec![folder],
+                destination: destination.clone(),
+                options: CreateOptions {
+                    level: Level::Store,
+                    ..CreateOptions::new(ArchiveFormat::Zip)
+                },
+                overwrite: false,
+                layout: crate::create::Layout::Volumes(boxit_codecs::volumes::SMALLEST),
+            },
+            &OpContext::silent(),
+        )
+        .unwrap();
+        let first = root.path().join("cut.zip.001");
+        let opened = if first.exists() { first } else { destination };
+        let sessions = Sessions::new();
+        let session = open(&sessions, &opened);
+        assert!(session.index.info().files >= 1);
+    }
+
+    struct Rewrite(PathBuf);
+
+    impl Progress for Rewrite {
+        fn entry(&self, _path: &str) {
+            if fs::write(&self.0, b"changed while the list was read").is_err() {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new().append(true).open(&self.0).unwrap();
+                file.write_all(b"x").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_archive_written_while_it_is_listed_is_archive_changed() {
+        let root = TempDir::new().unwrap();
+        let path = packed(
+            root.path(),
+            "a.tar.gz",
+            CreateOptions::new(ArchiveFormat::TarGz),
+            &[("a.txt", "alpha"), ("b.txt", "beta")],
+        );
+        let sessions = Sessions::new();
+        let ctx = OpContext {
+            progress: Arc::new(Rewrite(path.clone())),
+            ..OpContext::silent()
+        };
+        let error = sessions
+            .open(&path, None, NameEncoding::Auto, &ctx)
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "archiveChanged");
+    }
+
+    fn put16(out: &mut Vec<u8>, value: u16) {
+        out.extend(value.to_le_bytes());
+    }
+
+    fn put32(out: &mut Vec<u8>, value: u32) {
+        out.extend(value.to_le_bytes());
+    }
+
+    fn put64(out: &mut Vec<u8>, value: u64) {
+        out.extend(value.to_le_bytes());
+    }
+
+    /// A ZIP64 archive of empty stored files, enough of them that the tree
+    /// is not kept after the archive is closed.
+    fn many_empty_files(count: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut central = Vec::new();
+        for index in 0..count {
+            let name = format!("{index:06}");
+            let offset = bytes.len() as u64;
+            bytes.extend(b"PK\x03\x04");
+            put16(&mut bytes, 20);
+            put16(&mut bytes, 0);
+            put16(&mut bytes, 0);
+            put16(&mut bytes, 0);
+            put16(&mut bytes, 0);
+            put32(&mut bytes, 0);
+            put32(&mut bytes, 0);
+            put32(&mut bytes, 0);
+            put16(&mut bytes, name.len() as u16);
+            put16(&mut bytes, 0);
+            bytes.extend(name.as_bytes());
+
+            central.extend(b"PK\x01\x02");
+            put16(&mut central, 20);
+            put16(&mut central, 20);
+            put16(&mut central, 0);
+            put16(&mut central, 0);
+            put16(&mut central, 0);
+            put16(&mut central, 0);
+            put32(&mut central, 0);
+            put32(&mut central, 0);
+            put32(&mut central, 0);
+            put16(&mut central, name.len() as u16);
+            put16(&mut central, 0);
+            put16(&mut central, 0);
+            put16(&mut central, 0);
+            put16(&mut central, 0);
+            put32(&mut central, 0);
+            put32(&mut central, offset as u32);
+            central.extend(name.as_bytes());
+        }
+        let cd_offset = bytes.len() as u64;
+        let cd_size = central.len() as u64;
+        bytes.extend(central);
+        let zip64_at = bytes.len() as u64;
+        bytes.extend(b"PK\x06\x06");
+        put64(&mut bytes, 44);
+        put16(&mut bytes, 45);
+        put16(&mut bytes, 45);
+        put32(&mut bytes, 0);
+        put32(&mut bytes, 0);
+        put64(&mut bytes, u64::from(count));
+        put64(&mut bytes, u64::from(count));
+        put64(&mut bytes, cd_size);
+        put64(&mut bytes, cd_offset);
+        bytes.extend(b"PK\x06\x07");
+        put32(&mut bytes, 0);
+        put64(&mut bytes, zip64_at);
+        put32(&mut bytes, 1);
+        bytes.extend(b"PK\x05\x06");
+        put16(&mut bytes, 0);
+        put16(&mut bytes, 0);
+        put16(&mut bytes, 0xffff);
+        put16(&mut bytes, 0xffff);
+        put32(&mut bytes, 0xffff_ffff);
+        put32(&mut bytes, 0xffff_ffff);
+        put16(&mut bytes, 0);
+        bytes
+    }
+
+    #[test]
+    fn a_tree_of_too_many_entries_is_not_kept() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("many.zip");
+        fs::write(&path, many_empty_files(400_001)).unwrap();
+        let sessions = Sessions::new();
+        let session = open(&sessions, &path);
+        assert_eq!(session.index.count(), 400_001);
+        sessions.close(session.id);
+        let again = open(&sessions, &path);
+        assert_eq!(again.index.count(), 400_001);
     }
 }

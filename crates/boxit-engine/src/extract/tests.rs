@@ -642,6 +642,31 @@ fn a_hard_link_is_another_name_of_an_extracted_file() {
 }
 
 #[test]
+fn a_hard_link_is_not_taken_through_a_symlink() {
+    let root = TempDir::new().unwrap();
+    let destination = root.path().join("out");
+    let hardlink = |path: &str, target: &str| EntryMeta {
+        kind: EntryKind::Hardlink,
+        link_target: Some(target.to_owned()),
+        ..EntryMeta::file(path, 0)
+    };
+    let mut archive = MemoryArchive::new()
+        .folder("dir")
+        .file("dir/ok.txt", b"ok")
+        .symlink("inside", "dir")
+        .entry(hardlink("alias.txt", "inside/ok.txt"), b"");
+    let outcome = run(&mut archive, &with_links(&destination)).unwrap();
+    assert_eq!(tree(&destination)["dir/ok.txt"], "ok");
+    if outcome.links == 1 {
+        assert_eq!(reasons(&outcome), [("alias.txt", "symlinkParent")]);
+        assert!(!destination.join("alias.txt").exists());
+    } else {
+        // This Windows account may not create links.
+        assert!(reasons(&outcome).contains(&("inside", "symlinkNotPermitted")));
+    }
+}
+
+#[test]
 fn an_archive_that_unpacks_too_much_is_stopped_and_undone() {
     let root = TempDir::new().unwrap();
     let destination = root.path().join("out");

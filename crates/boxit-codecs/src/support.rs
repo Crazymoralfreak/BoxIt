@@ -345,14 +345,22 @@ pub(crate) fn read_link_target(data: &mut dyn Read) -> io::Result<String> {
 
 /// The number of threads an operation may use, as a pool for `rayon`.
 pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool> {
-    let mut threads = threads.max(1);
-    let mut pause = std::time::Duration::from_millis(20);
-    for attempt in 0..6 {
-        match rayon::ThreadPoolBuilder::new()
+    retry_pool(threads, |threads| {
+        rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("boxit-work-{index}"))
             .build()
-        {
+    })
+}
+
+fn retry_pool(
+    threads: usize,
+    mut build: impl FnMut(usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+) -> Result<rayon::ThreadPool> {
+    let mut threads = threads.max(1);
+    let mut pause = std::time::Duration::from_millis(20);
+    for attempt in 0..6 {
+        match build(threads) {
             Ok(pool) => return Ok(pool),
             Err(error) if attempt < 5 && pool_unavailable(&error) => {
                 std::thread::sleep(pause);
@@ -688,5 +696,76 @@ mod tests {
         let mut buf = [0u8; 1];
         assert!(watched.read(&mut buf).is_err());
         assert!(watched.failure().is_some());
+    }
+
+    fn refused_pool(kind: io::ErrorKind, detail: &'static str) -> rayon::ThreadPoolBuildError {
+        rayon::ThreadPoolBuilder::new()
+            .spawn_handler(move |_| Err(io::Error::new(kind, detail)))
+            .build()
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_pool_retries_when_threads_are_briefly_unavailable() {
+        let busy = refused_pool(io::ErrorKind::WouldBlock, "temporarily unavailable");
+        assert!(pool_unavailable(&busy));
+        assert!(pool_unavailable(&refused_pool(
+            io::ErrorKind::Interrupted,
+            "interrupted"
+        )));
+        let raw = rayon::ThreadPoolBuilder::new()
+            .spawn_handler(|_| Err(io::Error::from_raw_os_error(11)))
+            .build()
+            .unwrap_err();
+        assert!(pool_unavailable(&raw));
+        assert!(pool_unavailable(
+            &rayon::ThreadPoolBuilder::new()
+                .spawn_handler(|_| Err(io::Error::from_raw_os_error(35)))
+                .build()
+                .unwrap_err()
+        ));
+
+        let mut fails = 0usize;
+        let pool = retry_pool(4, |threads| {
+            if fails < 3 {
+                fails += 1;
+                Err(refused_pool(
+                    io::ErrorKind::WouldBlock,
+                    "temporarily unavailable",
+                ))
+            } else {
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build()
+            }
+        })
+        .unwrap();
+        assert!(pool.current_num_threads() >= 1);
+
+        let error = retry_pool(2, |_| {
+            Err(refused_pool(
+                io::ErrorKind::WouldBlock,
+                "temporarily unavailable",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "internal");
+    }
+
+    #[test]
+    fn a_pool_gives_up_when_the_refusal_is_not_temporary() {
+        let refused = refused_pool(io::ErrorKind::Other, "no workers");
+        assert!(!pool_unavailable(&refused));
+        let error =
+            retry_pool(1, |_| Err(refused_pool(io::ErrorKind::Other, "no workers"))).unwrap_err();
+        assert_eq!(error.code, "internal");
+        assert!(pool(1).is_ok());
+    }
+
+    #[test]
+    fn a_global_pool_that_is_already_there_is_not_a_temporary_refusal() {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build_global();
+        let error = rayon::ThreadPoolBuilder::new().build_global().unwrap_err();
+        assert!(!pool_unavailable(&error));
     }
 }

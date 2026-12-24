@@ -782,8 +782,9 @@ fn a_destination_without_a_name_and_a_file_read_as_a_folder_fail() {
 
     let mut ctx = OpContext::silent();
     ctx.budget.threads = 100_000;
-    let gathered = gather(std::slice::from_ref(&file), &[], &ctx);
-    assert!(gathered.is_err() || gathered.unwrap().files == 1);
+    let gathered = gather(std::slice::from_ref(&file), &[], &ctx).unwrap();
+    assert_eq!(gathered.files, 1);
+    assert!(walk_pool(100_000).unwrap().current_num_threads() <= MOST_WALK_THREADS);
 }
 
 #[test]
@@ -1169,4 +1170,31 @@ fn a_global_pool_that_is_already_there_is_not_a_temporary_refusal() {
         .build_global();
     let error = rayon::ThreadPoolBuilder::new().build_global().unwrap_err();
     assert!(!pool_unavailable(&error));
+}
+
+#[test]
+fn a_folder_ending_in_dot_dot_is_stored_without_a_wrapper() {
+    let root = TempDir::new().unwrap();
+    let sources = sample(root.path());
+    let destination = root.path().join("dotdot.zip");
+    // `absolute` keeps `..` on Unix, and a path that ends in `..` has no
+    // file name: the walk then stores the folder content without a wrapper.
+    let created = create(
+        &request(
+            vec![sources[0].join("..")],
+            &destination,
+            ArchiveFormat::Zip,
+        ),
+        &OpContext::silent(),
+    )
+    .unwrap();
+    assert!(created.files > 0);
+    let listing = Archive::open(&destination, ArchiveOptions::default())
+        .unwrap()
+        .list(&OpContext::silent())
+        .unwrap();
+    assert!(listing
+        .entries
+        .iter()
+        .any(|entry| entry.meta.path.ends_with("readme.txt")));
 }

@@ -86,12 +86,15 @@ $cases = @(
     @{ Format = "7z"; Switches = @("-t7z", "-mx=5") }
 )
 
-$rows = foreach ($set in $sets) {
+# PowerShell names are case-insensitive, and the typed [string]$Set parameter
+# turns a loop variable named $set into that string. The corpus path then
+# disappears and create is called without <SOURCES>.
+$rows = foreach ($corpusSet in $sets) {
     foreach ($case in $cases) {
         $ours = Join-Path $Work "boxit.$($case.Format)"
         $theirs = Join-Path $Work "7zip.$($case.Format)"
         $unpacked = Join-Path $Work "unpacked"
-        $source = $set.path
+        $source = $corpusSet.path
         $switches = $case.Switches
 
         $boxitPack = Measure-Best { & $Cli create $ours $source --overwrite --quiet | Out-Null } { }
@@ -104,10 +107,10 @@ $rows = foreach ($set in $sets) {
         & $clear
 
         [pscustomobject]@{
-            set                = $set.set
+            set                = $corpusSet.set
             format             = $case.Format
-            files              = $set.files
-            bytes              = $set.bytes
+            files              = $corpusSet.files
+            bytes              = $corpusSet.bytes
             boxitPacked        = (Get-Item $ours).Length
             sevenZipPacked     = (Get-Item $theirs).Length
             boxitPackSeconds   = $boxitPack

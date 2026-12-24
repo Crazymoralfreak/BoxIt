@@ -1296,6 +1296,38 @@ pub(crate) mod tests {
         // Times: short stamps and a truncated table.
         ridge.times(&[0b0000_0111, 123, 1, 2, 3, 4, 5, 0]);
         assert!(ridge.created.is_some());
+        // Bits past accessed are kept in the table and ignored.
+        ridge.times(&[
+            0b0000_1111,
+            123,
+            1,
+            2,
+            3,
+            4,
+            5,
+            0,
+            123,
+            1,
+            2,
+            3,
+            4,
+            5,
+            0,
+            123,
+            1,
+            2,
+            3,
+            4,
+            5,
+            0,
+            123,
+            1,
+            2,
+            3,
+            4,
+            5,
+            0,
+        ]);
         ridge.times(&[0x80]); // long flag, no stamps
         ridge.times(&[]);
     }

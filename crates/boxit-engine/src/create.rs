@@ -393,6 +393,9 @@ pub(crate) struct Gathered {
     bytes_known: bool,
 }
 
+/// More workers than this do not help a walk and can exhaust the machine.
+const MOST_WALK_THREADS: usize = 256;
+
 /// A pool for walking the sources. The system may refuse a thread while
 /// many operations start at once; then the walk tries again with fewer.
 fn walk_pool(threads: usize) -> Result<rayon::ThreadPool> {
@@ -405,7 +408,7 @@ fn retry_walk_pool(
     threads: usize,
     mut build: impl FnMut(usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
 ) -> Result<rayon::ThreadPool> {
-    let mut threads = threads.max(1);
+    let mut threads = threads.clamp(1, MOST_WALK_THREADS);
     let mut pause = Duration::from_millis(20);
     for attempt in 0..6 {
         match build(threads) {

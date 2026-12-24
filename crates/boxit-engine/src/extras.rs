@@ -134,12 +134,15 @@ impl boxit_core::DataSource for FromArchive {
         let failed = Arc::clone(&self.failed);
         let ctx = self.ctx.clone();
         thread::spawn(move || {
+            // The writer of the archive sees the end of the pipe when this
+            // writer is dropped. The failure is stored first, otherwise the
+            // conversion can finish before the error is there.
+            let sink = Pump {
+                index,
+                writer: Mutex::new(writer),
+            };
             let outcome = (|| -> Result<()> {
                 let mut opened = boxit_codecs::open(&path, options)?;
-                let sink = Pump {
-                    index,
-                    writer: Mutex::new(writer),
-                };
                 opened
                     .reader
                     .extract(&Selection::indexes(vec![index]), &sink, &ctx)?;

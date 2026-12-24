@@ -1073,6 +1073,16 @@ pub(crate) mod tests {
         assert!(lzx.decode(&writer.bytes, &mut [0; 300]).is_err());
     }
 
+    #[test]
+    fn more_than_sixteen_bits_are_read_as_one_number() {
+        let mut writer = Writer::new();
+        writer.put(0x1_ABCD, 17);
+        writer.pad(true);
+        let mut bits = Bits::new(&writer.bytes);
+        assert_eq!(bits.many(17), 0x1_ABCD);
+        assert_eq!(bits.many(16), 0);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 

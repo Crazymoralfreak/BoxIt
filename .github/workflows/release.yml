@@ -34,7 +34,9 @@ jobs:
       - name: Verify the approved commit and tag
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/check-preflight.mjs "$GITHUB_SHA" "$GITHUB_REF_NAME"
+        # Correctness stays mandatory. 0.0.4 missed 10× / 110% ZIP; the
+        # recorded decision is to publish that measured candidate anyway.
+        run: node scripts/check-preflight.mjs "$GITHUB_SHA" "$GITHUB_REF_NAME" --accept-decision
 
   desktop:
     needs: preflight

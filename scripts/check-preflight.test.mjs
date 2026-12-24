@@ -178,6 +178,34 @@ test("a performance miss pauses for a decision without calling it invalid eviden
   }
 });
 
+test("an explicit decision publishes a complete miss without skipping correctness", () => {
+  const raw = shapes();
+  for (const round of raw[0].rounds.slice(1)) {
+    round.find((sample) => sample.id === "boxit").pack.ns *= 100;
+  }
+  const accepted = harness({ comparison: makeComparison(raw, sha) });
+  try {
+    const result = checkPreflight(sha, tag, { gh: accepted.gh, acceptDecision: true });
+    assert.equal(result.comparison.passed, false);
+    assert.equal(result.decisionAccepted, true);
+  } finally {
+    accepted.cleanup();
+  }
+
+  const blocked = harness({
+    comparison: makeComparison(raw, sha),
+    coverage: { sha, covered: 98, total: 100 },
+  });
+  try {
+    assert.throws(
+      () => checkPreflight(sha, tag, { gh: blocked.gh, acceptDecision: true }),
+      /below 99%/,
+    );
+  } finally {
+    blocked.cleanup();
+  }
+});
+
 test("incomplete workflows block the release", () => {
   for (const name of ["CI", "Coverage", "Fuzzing", "Benchmarks"]) {
     const { gh, cleanup } = harness({ missing: new Set([name]) });

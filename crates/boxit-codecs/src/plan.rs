@@ -159,8 +159,8 @@ pub fn memory_to_create(options: &CreateOptions, budget: Budget) -> u64 {
             }
             Method::Ppmd => threads * ppmd_memory(options.level),
             Method::Zstd => {
-                let window = dictionary(options).map_or_else(
-                    || match options.level {
+                let window = dictionary(options).map_or(
+                    match options.level {
                         Level::Store | Level::Fast => MIB,
                         Level::Normal => 2 * MIB,
                         Level::Maximum => 8 * MIB,

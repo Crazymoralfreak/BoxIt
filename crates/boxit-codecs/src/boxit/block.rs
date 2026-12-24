@@ -16,7 +16,11 @@ pub(super) fn encode(raw: &[u8], stride: Option<usize>, pattern: bool) -> Result
     }
 
     // Pick one encoder. A bad prediction costs at most one attempt.
-    let width = if pattern { period(raw, stride) } else { None };
+    let width = if pattern {
+        period(raw, stride).filter(|&width| width > 1 || uniform_records(raw, width))
+    } else {
+        None
+    };
     let (method, mut packed) = if let Some(width) = width {
         (PATTERN, pack_pattern(raw, width))
     } else {
@@ -97,6 +101,15 @@ fn period(raw: &[u8], stride: Option<usize>) -> Option<usize> {
     best
 }
 
+/// True when every whole record after the template equals the template.
+/// Width 1 that is not such a fill is a byte RLE of mixed data: packing
+/// walks every byte, and sparse blocks then lose to LZ4 or Zstd.
+fn uniform_records(raw: &[u8], width: usize) -> bool {
+    let tail = raw.len() % width;
+    let body = raw.len() - width - tail;
+    raw[width..width + body] == raw[..body]
+}
+
 /// Four short samples, at most 4 KiB in all. Frequent repeated words favour
 /// LZ4; an almost uniform byte distribution with no word matches favours
 /// storing. Leave mixed blocks and small alphabets to Zstd.
@@ -153,8 +166,7 @@ fn pack_pattern(raw: &[u8], width: usize) -> Vec<u8> {
     let tail = records.remainder();
     let mut copies = 0u32;
     // Long periodic runs, including fills, need just one comparison.
-    let body = raw.len() - width - tail.len();
-    if raw[width..width + body] == raw[..body] {
+    if uniform_records(raw, width) {
         copies = records.len() as u32;
     } else {
         for record in &mut records {
@@ -277,12 +289,65 @@ mod tests {
 
         // Too short to call noise, but compressing it would make it bigger.
         round_trip(&uniform[..64], None, false, 0);
-        // All three samples suggest a fill, but the middle differs from
-        // the template. Stop the attempt as soon as it loses to Store.
+        // Samples suggest a fill, but the middle differs from the template.
+        // Byte RLE of mixed data is left to the fallback codecs.
         let mut misleading = [0; 1024];
         misleading[100..900].fill(1);
         assert_eq!(period(&misleading, None), Some(1));
-        round_trip(&misleading, None, true, 0);
+        assert!(!uniform_records(&misleading, 1));
+        let (method, packed) = encode(&misleading, None, true).unwrap();
+        assert_ne!(method, PATTERN);
+        assert_eq!(
+            decode(method, &packed, misleading.len()).unwrap(),
+            misleading
+        );
+    }
+
+    #[test]
+    fn sparse_blocks_skip_byte_rle_and_keep_a_true_fill() {
+        let mut sparse = vec![0; 1 << 16];
+        sparse[1200..1320].fill(9);
+        for (i, byte) in sparse[8000..8180].iter_mut().enumerate() {
+            *byte = (i * 13 + 5) as u8;
+        }
+        assert_eq!(period(&sparse, None), Some(1));
+        assert!(!uniform_records(&sparse, 1));
+        let (method, packed) = encode(&sparse, None, true).unwrap();
+        assert_ne!(method, PATTERN);
+        assert!(packed.len() < sparse.len());
+        assert_eq!(decode(method, &packed, sparse.len()).unwrap(), sparse);
+        let fill = vec![0; 1 << 16];
+        assert!(uniform_records(&fill, 1));
+        round_trip(&fill, None, true, PATTERN);
+    }
+
+    #[test]
+    fn a_wide_period_that_does_not_pack_is_stored() {
+        let width = 16;
+        let template: Vec<_> = (0..width as u8).collect();
+        let other: Vec<_> = template.iter().map(|byte| byte ^ 0x5a).collect();
+        let mut raw = template.repeat(200);
+        let sample = 64;
+        let last = raw.len() - width - sample;
+        for byte in raw.iter_mut().take(last / 2).skip(80) {
+            *byte = !*byte;
+        }
+        for byte in raw.iter_mut().take(last).skip(last / 2 + sample + width) {
+            *byte = !*byte;
+        }
+        // Keep the sampled records periodic, but not equal to the template.
+        for (i, byte) in raw[last / 2..last / 2 + sample + width]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = other[i % width];
+        }
+        for (i, byte) in raw[last..].iter_mut().enumerate() {
+            *byte = other[i % width];
+        }
+        assert_eq!(period(&raw, None), Some(width));
+        assert!(!uniform_records(&raw, width));
+        round_trip(&raw, None, true, STORE);
     }
 
     #[test]
